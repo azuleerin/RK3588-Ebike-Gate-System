@@ -1,0 +1,60 @@
+{
+  "_comment": "Phase 2 业务中枢的 4 路配置契约(示例/脱敏版)。真实文件放仓库外, 渲染成 gate.env.local 供 rk_gate 使用。",
+  "device": {
+    "sn": "RK3588-GATE-01",
+    "default_plate_prefix": "苏N",
+    "daily_reset_time": "00:00:00",
+    "relay_pulse_ms": 500,
+    "relay_cooldown_sec": 5.0
+  },
+  "channels": [
+    {
+      "id": "ch1",
+      "location": "东门入口",
+      "rtsp_url": "rtsp://127.0.0.1:8555/live",
+      "preview_url": "http://127.0.0.1:8080/preview/ch1",
+      "mode": "near",
+      "direction": "in",
+      "detect_enabled": true,
+      "count_enabled": true,
+      "barrier_enabled": true,
+      "tripwire": {"x1": 700, "y1": 880, "x2": 1200, "y2": 880}
+    },
+    {
+      "id": "ch2",
+      "location": "东门出口",
+      "rtsp_url": "rtsp://127.0.0.1:8555/live",
+      "preview_url": "http://127.0.0.1:8080/preview/ch2",
+      "mode": "near",
+      "direction": "out",
+      "detect_enabled": true,
+      "count_enabled": true,
+      "barrier_enabled": true,
+      "tripwire": {"x1": 700, "y1": 880, "x2": 1200, "y2": 880}
+    },
+    {
+      "id": "ch3",
+      "location": "西门入口",
+      "rtsp_url": "rtsp://127.0.0.1:8555/live",
+      "preview_url": "http://127.0.0.1:8080/preview/ch3",
+      "mode": "near",
+      "direction": "in",
+      "detect_enabled": true,
+      "count_enabled": true,
+      "barrier_enabled": false,
+      "tripwire": {"x1": 700, "y1": 880, "x2": 1200, "y2": 880}
+    },
+    {
+      "id": "ch4",
+      "location": "西门出口",
+      "rtsp_url": "rtsp://127.0.0.1:8555/live",
+      "preview_url": "http://127.0.0.1:8080/preview/ch4",
+      "mode": "high",
+      "direction": "out",
+      "detect_enabled": true,
+      "count_enabled": true,
+      "barrier_enabled": true,
+      "tripwire": {"x1": 900, "y1": 1000, "x2": 2600, "y2": 1000}
+    }
+  ]
+}
