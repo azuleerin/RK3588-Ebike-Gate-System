@@ -237,21 +237,25 @@
 
 | commit | 说明 | LOC |
 |:--|:--|--:|
-| `2ec2bab` | 统一 4 路配置契约 + `gate.env.local` 渲染器（含防注入） | +313 |
-| `13913bf` | 异步外设驱动：LED 屏（协议逐字节对齐 `led_serial.cc`）+ 抬杆继电器（四重联锁） | +634 |
-| `6c3a173` | 业务中枢 `gate_hub.py`（437 行）+ Web 4 路配置视图 | +734 |
-| `fdf0440` | Web 控制台接入 4 路业务中枢（反向代理） | +48 |
-| `9d1694a` | 7 项单元测试与沙盒 HTTP 压测 | +239 |
-| `488ce0c` | 补第 8 项：LED 协议与 C++ 实现逐字节一致 | +50 |
-| `10efcb1` | docs：过夜复验章节（偏差说明 + 根因终诊 + A/B/C + 16 项验收） | +104 |
-| `ed8ead0` / `c059bc1` | docs：同步历史重写后的新 commit SHA | +4 -4 |
-| `66ba5a8` | fix：跨天启动的 `reset_audit` 条目一直写不进去 | +22 -2 |
-| `5fb70f3` | fix：计数方向以通道配置为权威 + 拒收非法方向 | +40 -5 |
-| `c0243c2` | docs：过夜执行完整晨报（Stage 1/2/3 全量） | +299 |
-| `b2e5106` / `5cf1158` | docs：报告章节重排（编号与物理顺序一致） | +136 -133 |
-| `504dae0` | docs：记录中枢对接真实 rk_gate 日志的端到端验证 | +20 -1 |
-| `f19ad1c` | docs：填入 60 分钟长跑全表与门槛判定 | +59 -2 |
-| `cdfbc02` | docs：NPU 三核区间修正为 33%~42% | +1 -1 |
+| `2ec2bab` | feat(p2b): Phase 2 统一 4 路配置契约与 gate.env.local 渲染器 | +313 |
+| `13913bf` | feat(p2b): Phase 2 异步外设驱动(LED 屏 + 抬杆继电器) | +634 |
+| `6c3a173` | feat(p2b): Phase 2 最小化业务中枢 gate_hub.py + Web 4 路配置视图 | +734 |
+| `fdf0440` | feat(p2b): Web 控制台接入 4 路业务中枢(反向代理) | +48 |
+| `9d1694a` | test(p2b): Phase 2 业务中枢的 7 项单元测试与沙盒 HTTP 压测 | +239 |
+| `488ce0c` | test(p2b): 补第 8 项 —— LED 协议与仓库既有 C++ 实现逐字节一致 | +50 |
+| `10efcb1` | docs(p2b): 补过夜无人值守复验章节(偏差说明 + 根因终诊 + A/B/C + 16项验收) | +104 |
+| `ed8ead0` | docs(p2b): 同步历史重写后的新 commit SHA | +3 -3 |
+| `c059bc1` | docs(p2b): 补齐报告里最后一处旧 SHA 引用 | +1 -1 |
+| `66ba5a8` | fix(p2b): 跨天启动的 reset_audit 条目一直写不进去(自查发现的真 bug) | +22 -2 |
+| `5fb70f3` | fix(p2b): 计数方向以【通道配置】为权威, 并拒收非法方向(自查发现的两个真 bug) | +40 -5 |
+| `c0243c2` | docs(p2b): 过夜执行完整晨报(Stage 1/2/3 全量) | +318 |
+| `b2e5106` | docs(p2b): 报告章节重排(过夜复验节移至文末并改为第八节) | +72 -69 |
+| `5cf1158` | docs(p2b): 过夜复验节移回第八节位置, 章节编号与物理顺序一致 | +64 -64 |
+| `504dae0` | docs(p2b): 记录 Stage 2 中枢对接真实 rk_gate 日志的端到端验证 | +20 -1 |
+| `f19ad1c` | docs(p2b): 填入 60 分钟长跑全表与门槛判定 —— Stage 1 硬性门槛 100% 绿灯 | +60 -1 |
+| `cdfbc02` | docs(p2b): NPU 三核区间修正为 33%~42%(31 次 x 3 核 = 93 个读数) | +1 -1 |
+| `6c8db7c` | docs(p2b): 台账同步为历史清理后的最终 commit SHA | +5 |
+| `046c18c` | fix(p2b): 中继管理脚本要认 systemd 托管的那份 | +41 -10 |
 
 **新增文件（19 个）**：`docs/p2b_rtsp_4ch_verify_report.md`、`config/channels.example.json`、
 `scripts/gate_env_local.sh`、`scripts/gate_hub.py`、`scripts/hub_view.py`、`scripts/hub_inputs.py`、
