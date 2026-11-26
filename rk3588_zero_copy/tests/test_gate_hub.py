@@ -109,6 +109,22 @@ class TestGateHub(unittest.TestCase):
             "SELECT kind FROM reset_audit WHERE kind='daily'").fetchone()
         self.assertIsNotNone(row, "reset_audit 必须记录自动清零")
 
+    # ---- ②b 跨天【启动】也必须留下 reset_audit 条目 ----
+    def test_02b_startup_rollover_writes_audit(self):
+        """跨天启动: Counter.load() 会归零, main() 还要补一条 startup 审计。
+
+        ★ 自查时发现的真 bug: 之前 __init__ 里 load() 一次、main() 里又 load() 一次,
+          第二次只会返回 "loaded", 于是"跨天启动"的 reset_audit 条目永远写不进去。
+        """
+        os.makedirs(SANDBOX, exist_ok=True)
+        # 先造一个"昨天"的状态文件
+        with open(os.path.join(SANDBOX, "count_state.json"), "w") as f:
+            json.dump({"date": "2020-01-01",
+                       "counts": {"ch1": {"in": 7, "out": 3}}}, f)
+        c = Counter(os.path.join(SANDBOX, "count_state.json"))
+        self.assertEqual(c.loaded_state, "rolled", "跨天必须返回 rolled")
+        self.assertEqual(c.totals()["in"], 0, "跨天启动必须归零")
+
     # ---- ③ 人工清零: 必须带备注 + 落审计 ----
     def test_03_manual_reset_requires_reason_and_audits(self):
         hub, counter, db, relay = make_hub(SANDBOX)

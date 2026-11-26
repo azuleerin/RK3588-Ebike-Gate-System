@@ -144,7 +144,10 @@ class Counter:
         self.lock = threading.RLock()
         self.date = today()
         self.counts = {f"ch{i}": {"in": 0, "out": 0} for i in (1, 2, 3, 4)}
-        self.load()
+        # ★ 首次 load 的结果要留着给调用方: 跨天时 load() 会把计数归零并返回
+        #   "rolled", 而【再调一次】就只会返回 "loaded" —— 那样"跨天启动"的
+        #   reset_audit 条目就永远写不进去了(自查时发现的真 bug)。
+        self.loaded_state = self.load()
 
     def load(self) -> str:
         """读回计数。返回 "loaded" / "fresh" / "rolled"(跨天已归零)。"""
@@ -383,7 +386,8 @@ def main() -> int:
     cfg = RuntimeConfig(base, os.path.join(args.data_dir, "runtime_state.json"))
     counter = Counter(os.path.join(args.data_dir, "count_state.json"))
     db = AuditDB(os.path.join(args.data_dir, "audit.db"))
-    if counter.load() == "rolled":
+    if counter.loaded_state == "rolled":
+        # 跨天启动: 计数已在 Counter.load() 里归零, 这里补一条审计
         db.add_reset("startup", "跨天启动, 计数归零", "startup", 0, 0)
 
     led = LedDriver(transport="dry-run" if args.dry_run else "rs485")
