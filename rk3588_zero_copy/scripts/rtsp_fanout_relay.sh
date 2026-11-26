@@ -66,6 +66,13 @@ start)
         echo "[relay] 已经在跑 (PID $(cat "$PID_FILE"))"
         exit 0
     fi
+    # ★ systemd 已经在托管时不要再起一个 —— 端口会被占, 起不来还留一堆日志。
+    if command -v systemctl >/dev/null 2>&1 && \
+       systemctl is-active --quiet rk-gate-fanout.service 2>/dev/null; then
+        spid=$(systemctl show rk-gate-fanout -p MainPID --value 2>/dev/null)
+        echo "[relay] 已由 systemd 托管(rk-gate-fanout.service), PID=$spid —— 无需再起"
+        exit 0
+    fi
     if [ ! -r "$SRC_FILE" ]; then
         echo "[relay] 读不到相机地址文件: $SRC_FILE" >&2
         echo "        里面应该是一行 rtsp://用户名:密码@相机IP:8557/ (权限 600)" >&2
@@ -91,8 +98,15 @@ start)
     ;;
 
 stop)
+    # ★ systemd 托管的也要能停 —— 回滚时"一条命令停干净"很重要。
     if ! alive; then
-        echo "[relay] 没在跑"
+        if command -v systemctl >/dev/null 2>&1 && \
+           systemctl is-active --quiet rk-gate-fanout.service 2>/dev/null; then
+            systemctl stop rk-gate-fanout.service 2>&1 | sed 's/^/    /'
+            echo "[relay] 已停(systemd 托管的 rk-gate-fanout.service)"
+        else
+            echo "[relay] 没在跑"
+        fi
         rm -f "$PID_FILE"
         exit 0
     fi
@@ -117,17 +131,34 @@ restart)
     ;;
 
 status)
-    if ! alive; then
-        echo "[relay] 状态: 未运行"
-        exit 1
+    # ★ 两种托管方式都要认:
+    #   (a) 本脚本自己起的(有 PID 文件);
+    #   (b) systemd 托管的 rk-gate-fanout.service(生产推荐, 随开机自启)。
+    #   只看 PID 文件的话, systemd 托管时会误报"未运行"。
+    if alive; then
+        echo "[relay] 状态: 运行中(脚本托管)  PID=$(cat "$PID_FILE")"
+        echo "[relay] 本地地址: rtsp://$BIND:$PORT$PATH_URI"
+        if command -v ss >/dev/null 2>&1; then
+            ss -tn 2>/dev/null | grep -c ":$PORT " | xargs echo "[relay] 本地 $PORT 上的连接数:"
+        fi
+        echo "[relay] 日志尾部:"
+        tail -5 "$LOG_FILE" 2>/dev/null | sed 's/^/    /'
+        exit 0
     fi
-    echo "[relay] 状态: 运行中  PID=$(cat "$PID_FILE")"
-    echo "[relay] 本地地址: rtsp://$BIND:$PORT$PATH_URI"
-    if command -v ss >/dev/null 2>&1; then
-        ss -tn 2>/dev/null | grep -c ":$PORT " | xargs echo "[relay] 本地 $PORT 上的连接数:"
+    if command -v systemctl >/dev/null 2>&1 && \
+       systemctl is-active --quiet rk-gate-fanout.service 2>/dev/null; then
+        spid=$(systemctl show rk-gate-fanout -p MainPID --value 2>/dev/null)
+        echo "[relay] 状态: 运行中(systemd 托管)  PID=$spid"
+        echo "[relay] 本地地址: rtsp://$BIND:$PORT$PATH_URI"
+        if command -v ss >/dev/null 2>&1; then
+            ss -tn 2>/dev/null | grep -c ":$PORT " | xargs echo "[relay] 本地 $PORT 上的连接数:"
+        fi
+        echo "[relay] 日志尾部:"
+        tail -5 /var/log.hdd/rk-gate-fanout.log 2>/dev/null | sed 's/^/    /'
+        exit 0
     fi
-    echo "[relay] 日志尾部:"
-    tail -5 "$LOG_FILE" 2>/dev/null | sed 's/^/    /'
+    echo "[relay] 状态: 未运行"
+    exit 1
     ;;
 
 *)
