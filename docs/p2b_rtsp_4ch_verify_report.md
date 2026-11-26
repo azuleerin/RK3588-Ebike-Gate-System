@@ -410,7 +410,26 @@ C 组素材实测规格：`hevc / Main 10 / yuv420p10le`（`DJI_20261102155401_0
 `rk-gate-fanout.service` **都不在它的删除列表里**（它只删 `/run/systemd/system/*.d`
 的临时 drop-in），复验后两者均在、中继照常运行。
 
-### 8.6 优雅停机与 NPU 真值
+### 8.6 Stage 2 中枢对接真实 rk_gate 的端到端验证
+
+在 60 分钟考机**同时**跑一个中枢实例对接**真实运行中**的 `rk_gate` 日志（独立数据目录
+`/tmp/gate_hub_test`，不碰生产目录）：
+
+```
+45 秒内消费到 10 条真实事件:
+  ch1 track=15  plate="，"    -> 补全 苏N·，     counted=1  relay_ok=1
+  ch1 track=20  plate="2"    -> 补全 苏N·2     counted=1  relay_ok=1
+  ch3 track=5   plate="彩"   -> 补全 苏N·彩    counted=1  relay_ok=0  reason=barrier_enabled=false
+  ...
+计数: ch1 in=5 / ch3 in=5, 总计 10;  审计库 pass_events 10 行
+```
+
+★ **联锁按配置生效**：示例配置里 `ch3.barrier_enabled=false`，
+中枢如实把该路判为「不抬杆」（`relay_ok=0`），但**照常计数** —— 两个开关互相独立。
+★ 日志尾部正则对真实日志行 5/5 命中，3 个反例（统计行 / track 非数字 / 无关文本）全部正确拒绝。
+★ 期间线上 `rk-gate` PID 不变、`NRestarts=0`，未受影响。
+
+### 8.7 优雅停机与 NPU 真值
 
 ```
 真实 RTSP 运行态优雅停机:  real 0m1.050s   Result=success   ExecMainStatus=0(非137)
