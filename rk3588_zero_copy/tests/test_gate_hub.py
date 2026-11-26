@@ -190,6 +190,56 @@ class TestGateHub(unittest.TestCase):
         self.assertIn("进3", lines[3])
         self.assertIn("出1", lines[3])
 
+    # ---- ⑧ LED 协议与仓库既有 C++ 实现逐字节一致 ----
+    def test_08_led_frame_matches_cpp_reference(self):
+        """把仓库里真实的 src/led_serial.cc 编一个参考帧, 与 Python 逐字节比对。
+
+        ★ 这是"协议对齐"的可执行证据 —— 不是嘴上说说。
+        ★ 没有 g++ 就跳过(纯 Python 环境不该被这个用例卡住)。
+        """
+        import shutil
+        import subprocess
+        import tempfile
+        if not shutil.which("g++"):
+            self.skipTest("没有 g++, 跳过 C++ 参考帧比对")
+        proj = PROJ
+        src = os.path.join(proj, "src", "led_serial.cc")
+        hdr = os.path.join(proj, "include")
+        if not (os.path.exists(src) and os.path.isdir(hdr)):
+            self.skipTest("仓库里没有 led_serial.cc, 跳过")
+        main_cc = r"""
+#include "led_serial.h"
+#include <cstdio>
+#include <string>
+#include <vector>
+int main(){
+    const std::string utf8 = "东门 欢迎光临";
+    std::string gbk;
+    if (!rk::LedSerial::utf8_to_gbk(utf8, gbk)) { printf("GBKFAIL\n"); return 1; }
+    std::vector<uint8_t> data;
+    data.push_back(1); data.push_back(10); data.push_back(1); data.push_back(0x00);
+    data.insert(data.end(), gbk.begin(), gbk.end());
+    rk::LedSerial led;
+    auto frame = led.build_packet(0x27, data);
+    for (auto b : frame) printf("%02x", b);
+    printf("\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            mf = os.path.join(td, "m.cc")
+            bf = os.path.join(td, "m")
+            with open(mf, "w") as f:
+                f.write(main_cc)
+            r = subprocess.run(["g++", "-O2", "-std=c++11", "-I", hdr, "-o", bf, mf, src],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                self.skipTest(f"C++ 参考帧编不出来: {r.stderr[:200]}")
+            out = subprocess.run([bf], capture_output=True, text=True).stdout.strip()
+        from drivers.led_driver import build_show_text_frame
+        py = build_show_text_frame("东门 欢迎光临", 10, 1, 1, 0).hex()
+        self.assertEqual(py, out, "Python 帧与 C++ led_serial.cc 不一致")
+
     # ---- ⑦ 沙盒 18080: 所有 API 200 且单次响应 < 100ms ----
     def test_07_sandbox_http_apis(self):
         proc = subprocess.Popen(
