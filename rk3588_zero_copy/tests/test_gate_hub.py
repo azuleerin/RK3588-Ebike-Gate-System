@@ -193,6 +193,26 @@ class TestGateHub(unittest.TestCase):
         self.assertIn("count_enabled=false", r["reason"])
         self.assertFalse(r["relay_ok"], "count 关掉时联锁必须挡住抬杆")
 
+    # ---- ⑤b 方向权威: 事件带的 direction 不得改写通道配置的计数方向 ----
+    def test_05b_direction_authority_and_validation(self):
+        """通道配置才是"这门是进还是出"的权威; 非法方向必须被拒。"""
+        cfg = json.loads(json.dumps(BASE_CFG))
+        cfg["channels"][0]["direction"] = "in"
+        hub, counter, db, relay = make_hub(SANDBOX, cfg=cfg)
+        # 事件声称 direction=out, 但通道配置是 in:
+        #   计数必须记在【通道配置的方向】(in), 而联锁因为方向不匹配而不抬杆
+        r = hub.handle_event({"channel_id": "ch1", "track_id": "d1",
+                              "direction": "out"})
+        self.assertEqual(counter.counts["ch1"]["in"], 1, "计数必须按通道配置的方向")
+        self.assertEqual(counter.counts["ch1"]["out"], 0)
+        self.assertFalse(r["relay_ok"], "方向不匹配必须不抬杆")
+        self.assertIn("方向不匹配", r["reason"])
+        # 非法方向: 计数器必须直接拒绝, 不许写出垃圾键
+        with self.assertRaises(ValueError):
+            counter.inc("ch1", "sideways")
+        self.assertEqual(sorted(counter.counts["ch1"].keys()), ["in", "out"],
+                         "计数里不许出现第三个方向键")
+
     # ---- ⑥ 残缺车牌补全 + 4 行 LED 文本 ----
     def test_06_plate_completion_and_led_lines(self):
         self.assertEqual(complete_plate("A339058", "苏N"), "苏N·A339058")

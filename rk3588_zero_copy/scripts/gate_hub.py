@@ -181,6 +181,13 @@ class Counter:
             os.replace(tmp, self.path)
 
     def inc(self, cid: str, direction: str) -> int:
+        """方向只认 in/out。
+
+        ★ 为什么要卡: direction 可能来自【外部输入】(/api/simulate/pass 的 body)。
+          放任未知值会往计数里写一个垃圾键, totals() 又看不到它 —— 计数就"丢了"。
+        """
+        if direction not in ("in", "out"):
+            raise ValueError(f"未知方向: {direction!r}(只允许 in/out)")
         with self.lock:
             c = self.counts.setdefault(cid, {"in": 0, "out": 0})
             c[direction] = c.get(direction, 0) + 1
@@ -223,19 +230,26 @@ class Hub:
         ch = self.cfg.get(cid)
         if ch is None:
             return {"ok": False, "reason": f"未知通道 {cid}"}
-        direction = ev.get("direction") or ch.get("direction", "in")
+        # ★ 两个方向不是一个东西:
+        #   ev_direction  —— 事件【声称】的方向, 只用于抬杆联锁的方向匹配判定;
+        #   count_dir     —— 【通道配置】的方向, 计数用它。通道配置才是
+        #                    "这个门是进还是出"的权威来源, 事件不能改写它。
+        ev_direction = ev.get("direction") or ch.get("direction", "in")
+        count_dir = ch.get("direction", "in")
+        if count_dir not in ("in", "out"):
+            count_dir = "in"
         track_id = ev.get("track_id", "")
         prefix = self.cfg.device().get("default_plate_prefix", "苏N")
         plate = complete_plate(ev.get("plate", ""), prefix)
         counted = False
         reason = ""
         if ch.get("count_enabled", True):
-            self.counter.inc(cid, direction)
+            self.counter.inc(cid, count_dir)
             counted = True
         else:
             reason = "count_enabled=false"
 
-        lines = build_display(ch.get("location", cid), plate, direction,
+        lines = build_display(ch.get("location", cid), plate, count_dir,
                               self.counter.totals(), prefix)
         with self.lock:
             self.last_led = lines
@@ -244,12 +258,13 @@ class Hub:
         except Exception as e:  # noqa: BLE001
             print(f"[hub] LED 上屏失败: {e}", file=sys.stderr)
 
-        r = self.relay.trigger(cid, track_id, direction, ch)
+        r = self.relay.trigger(cid, track_id, ev_direction, ch)
         with self.lock:
             self.last_relay = {"ts": now_iso(), "channel_id": cid,
                                "ok": r["ok"], "reason": r["reason"]}
         rec = {"ts": now_iso(), "channel_id": cid, "track_id": track_id,
-               "direction": direction, "plate": plate,
+               "direction": count_dir, "event_direction": ev_direction,
+               "plate": plate,
                "location": ch.get("location", ""), "counted": counted,
                "relay_ok": r["ok"], "reason": r["reason"] or reason}
         self.db.add_pass(rec)
