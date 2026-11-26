@@ -247,6 +247,11 @@
 | `ed8ead0` / `c059bc1` | docs：同步历史重写后的新 commit SHA | +4 -4 |
 | `66ba5a8` | fix：跨天启动的 `reset_audit` 条目一直写不进去 | +22 -2 |
 | `5fb70f3` | fix：计数方向以通道配置为权威 + 拒收非法方向 | +40 -5 |
+| `c0243c2` | docs：过夜执行完整晨报（Stage 1/2/3 全量） | +299 |
+| `b2e5106` / `5cf1158` | docs：报告章节重排（编号与物理顺序一致） | +136 -133 |
+| `504dae0` | docs：记录中枢对接真实 rk_gate 日志的端到端验证 | +20 -1 |
+| `f19ad1c` | docs：填入 60 分钟长跑全表与门槛判定 | +59 -2 |
+| `cdfbc02` | docs：NPU 三核区间修正为 33%~42% | +1 -1 |
 
 **新增文件（19 个）**：`docs/p2b_rtsp_4ch_verify_report.md`、`config/channels.example.json`、
 `scripts/gate_env_local.sh`、`scripts/gate_hub.py`、`scripts/hub_view.py`、`scripts/hub_inputs.py`、
