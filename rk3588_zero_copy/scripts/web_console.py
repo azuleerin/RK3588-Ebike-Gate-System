@@ -1254,6 +1254,13 @@ def gate_health_snapshot() -> dict:
 # HTTP 服务
 # ===========================================================================
 
+# ★ Phase 2 业务中枢(gate_hub.py)的地址。
+#   中枢只监听 127.0.0.1(不直接对外), 由本控制台【反向代理】出去,
+#   这样远端浏览器也能用同一套控制台看到 4 路配置视图。
+HUB_BASE = "http://127.0.0.1:18080"
+HUB_PROXY_TIMEOUT = 5.0
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "RKConsole/1.0"
     client: MqttClient = None       # type: ignore[assignment]
@@ -1277,6 +1284,33 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    # -------------------------------------------------- Phase 2 中枢代理
+    def _proxy_hub(self, method: str, subpath: str, body: bytes = b"") -> None:
+        """把请求转发给 127.0.0.1:18080 的业务中枢。
+
+        ★ 中枢只听 127.0.0.1, 所以远端浏览器必须经由本控制台代理过去;
+          直接 302 跳 127.0.0.1 会跳到【浏览器自己】的 localhost, 访问不到。
+        ★ 中枢没起来时返回 502 + 一句人话, 不抛栈。
+        """
+        import urllib.error
+        import urllib.request
+        url = HUB_BASE + subpath
+        req = urllib.request.Request(url, data=body or None, method=method,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=HUB_PROXY_TIMEOUT) as r:
+                payload = r.read()
+                ctype = r.headers.get("Content-Type", "application/json")
+        except urllib.error.HTTPError as e:
+            payload = e.read()
+            ctype = e.headers.get("Content-Type", "application/json")
+        except Exception as e:  # noqa: BLE001
+            self._send(502, json.dumps(
+                {"ok": False, "error": f"业务中枢未响应({HUB_BASE}): {e}"},
+                ensure_ascii=False).encode())
+            return
+        self._send(200, payload, ctype)
+
     # -------------------------------------------------------------- GET
     def do_GET(self):
         # ★ 路由只看【路径部分】, 查询串要剥掉。
@@ -1287,6 +1321,13 @@ class Handler(BaseHTTPRequestHandler):
             # 页面里的默认地址由后端注入 —— 换网段只改后端一个常量
             self._send(200, PAGE.replace("__DEFAULT_RTSP__", DEFAULT_RTSP),
                        "text/html; charset=utf-8")
+        elif path == "/hub":
+            # ★ Phase 2: 4 路业务中枢的页面(经代理出去)
+            self._proxy_hub("GET", "/")
+            return
+        elif path.startswith("/hub/api/"):
+            self._proxy_hub("GET", path[len("/hub"):])
+            return
         elif path == "/api/state":
             with LOCK:
                 s = {
@@ -1440,6 +1481,11 @@ class Handler(BaseHTTPRequestHandler):
     # -------------------------------------------------------------- POST
     def do_POST(self):
         path = self.path.split("?", 1)[0].split("#", 1)[0]
+        if path.startswith("/hub/api/"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            self._proxy_hub("POST", path[len("/hub"):], raw)
+            return
         if path in ("/api/rtsp", "/api/rtsp/test"):
             self._handle_rtsp(path)
             return
@@ -1728,6 +1774,8 @@ PAGE = r"""<!DOCTYPE html>
     <button class="vtab prod" id="tab-prod">生产监控(rk_gate 只读)</button>
     <button class="vtab" id="tab-demo">演示调试(rk_zero_copy)</button>
   </span>
+  <!-- ★ Phase 2: 4 路业务中枢配置视图(反向代理到 127.0.0.1:18080) -->
+  <a class="vtab" href="/hub" target="_blank" style="text-decoration:none">4 路配置(业务中枢)</a>
 </header>
 
 <main>
