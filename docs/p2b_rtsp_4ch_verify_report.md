@@ -322,70 +322,6 @@ kill -9 <中继 PID>
 
 ---
 
-## 九、30 秒回滚方案
-
-```bash
-# ① 停用真实相机外挂配置(改名保留备查)
-sudo touch /run/rk-gate/paused
-sudo mv /home/seeed/.config/rk-gate/gate.env.local \
-        /home/seeed/.config/rk-gate/gate.env.local.disabled
-# ② 停掉本地中继
-bash /home/seeed/rk_deploy/rk3588_zero_copy/scripts/rtsp_fanout_relay.sh stop
-# ③ 回到 4 路 MP4 生产基线
-sudo systemctl restart rk-gate
-sleep 6
-sudo rm -f /run/rk-gate/paused
-sudo /home/seeed/rk_deploy/rk3588_zero_copy/scripts/gate_health.sh
-```
-
-代码层面完整退回 `v2.5-web-console-ro`：
-
-```bash
-cd /home/seeed/rk_deploy
-git checkout main && git branch -D feat/p2b-rtsp-4ch-verify
-```
-
----
-
-## 十、复现步骤
-
-```bash
-# 1) 仓库外私密文件(权限 600, 不入 Git)
-mkdir -p /home/seeed/.config/rk-gate
-printf '%s\n' 'rtsp://用户名:密码@192.168.8.100:8557/' \
-        > /home/seeed/.config/rk-gate/real_rtsp.url
-chmod 600 /home/seeed/.config/rk-gate/real_rtsp.url
-
-# 2) 起本地零转码中继
-#    (生产推荐走 systemd, 随开机自启 + 崩溃自拉起)
-sudo cp rk3588_zero_copy/scripts/systemd/rk-gate-fanout.service /etc/systemd/system/
-sudo mkdir -p /etc/systemd/system/rk-gate.service.d
-sudo cp rk3588_zero_copy/scripts/systemd/rk-gate.service.d/10-fanout.conf \
-        /etc/systemd/system/rk-gate.service.d/
-sudo touch /var/log.hdd/rk-gate-fanout.log && sudo chown seeed:seeed /var/log.hdd/rk-gate-fanout.log
-sudo systemctl daemon-reload && sudo systemctl enable --now rk-gate-fanout.service
-#    (临时手工跑也可以: bash rk3588_zero_copy/scripts/rtsp_fanout_relay.sh start)
-
-# 3) 预检(必须 FAIL=0)
-bash rk3588_zero_copy/scripts/preflight_gate.sh | tail -3
-
-# 4) 切生产
-sudo touch /run/rk-gate/paused
-sudo systemctl restart rk-gate
-sleep 20
-sudo rm -f /run/rk-gate/paused
-
-# 5) 15 分钟稳态观测
-bash /tmp/rk_gate_soak_sampler.sh 15 /tmp/soak.csv
-```
-
-**注意**：`/home/seeed/.config/rk-gate/gate.env.local`（4 路指向 `rtsp://127.0.0.1:8555/live`）
-在仓库外，需按第二节"变更清单"的说明手工重建，内容见该文件现有版本。
-
----
-
----
-
 ## 八、过夜无人值守复验（2026-11-27 00:30 ~ 01:45）
 
 > 本节记录 Phase 1 封版后的**无人值守复验**：在真实 RTSP 4 路下重跑
@@ -487,3 +423,67 @@ C 组素材实测规格：`hevc / Main 10 / yuv420p10le`（`DJI_20261102155401_0
 ```
 
 <!--SOAK60_TABLE-->
+
+---
+
+## 九、30 秒回滚方案
+
+```bash
+# ① 停用真实相机外挂配置(改名保留备查)
+sudo touch /run/rk-gate/paused
+sudo mv /home/seeed/.config/rk-gate/gate.env.local \
+        /home/seeed/.config/rk-gate/gate.env.local.disabled
+# ② 停掉本地中继
+bash /home/seeed/rk_deploy/rk3588_zero_copy/scripts/rtsp_fanout_relay.sh stop
+# ③ 回到 4 路 MP4 生产基线
+sudo systemctl restart rk-gate
+sleep 6
+sudo rm -f /run/rk-gate/paused
+sudo /home/seeed/rk_deploy/rk3588_zero_copy/scripts/gate_health.sh
+```
+
+代码层面完整退回 `v2.5-web-console-ro`：
+
+```bash
+cd /home/seeed/rk_deploy
+git checkout main && git branch -D feat/p2b-rtsp-4ch-verify
+```
+
+---
+
+## 十、复现步骤
+
+```bash
+# 1) 仓库外私密文件(权限 600, 不入 Git)
+mkdir -p /home/seeed/.config/rk-gate
+printf '%s\n' 'rtsp://用户名:密码@192.168.8.100:8557/' \
+        > /home/seeed/.config/rk-gate/real_rtsp.url
+chmod 600 /home/seeed/.config/rk-gate/real_rtsp.url
+
+# 2) 起本地零转码中继
+#    (生产推荐走 systemd, 随开机自启 + 崩溃自拉起)
+sudo cp rk3588_zero_copy/scripts/systemd/rk-gate-fanout.service /etc/systemd/system/
+sudo mkdir -p /etc/systemd/system/rk-gate.service.d
+sudo cp rk3588_zero_copy/scripts/systemd/rk-gate.service.d/10-fanout.conf \
+        /etc/systemd/system/rk-gate.service.d/
+sudo touch /var/log.hdd/rk-gate-fanout.log && sudo chown seeed:seeed /var/log.hdd/rk-gate-fanout.log
+sudo systemctl daemon-reload && sudo systemctl enable --now rk-gate-fanout.service
+#    (临时手工跑也可以: bash rk3588_zero_copy/scripts/rtsp_fanout_relay.sh start)
+
+# 3) 预检(必须 FAIL=0)
+bash rk3588_zero_copy/scripts/preflight_gate.sh | tail -3
+
+# 4) 切生产
+sudo touch /run/rk-gate/paused
+sudo systemctl restart rk-gate
+sleep 20
+sudo rm -f /run/rk-gate/paused
+
+# 5) 15 分钟稳态观测
+bash /tmp/rk_gate_soak_sampler.sh 15 /tmp/soak.csv
+```
+
+**注意**：`/home/seeed/.config/rk-gate/gate.env.local`（4 路指向 `rtsp://127.0.0.1:8555/live`）
+在仓库外，需按第二节"变更清单"的说明手工重建，内容见该文件现有版本。
+
+---
