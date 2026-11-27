@@ -73,6 +73,20 @@ def make_hub(data_dir: str, cfg=None, **relay_kw):
     return hub, counter, db, relay
 
 
+def _port_busy(port: int) -> bool:
+    """端口是否已被占用。"""
+    import socket
+    s = socket.socket()
+    s.settimeout(0.5)
+    try:
+        s.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 class TestGateHub(unittest.TestCase):
 
     def setUp(self):
@@ -357,6 +371,12 @@ int main(){
 
     def test_09b_http_records_and_proxied_records(self):
         """直连 /api/records 与经反代的 /hub/api/records 都必须 200 + 有数据。"""
+        # ★ 端口必须先空着 —— 上一轮跑测试时有个残留的沙盒进程占着 18080,
+        #   结果这个用例连到了【别的实例】上, 断言"1 条"却拿到 6 条。
+        #   这种错位比失败更可怕(看着像产品 bug), 所以这里先明确检查。
+        for p in (PORT, PROXY_PORT):
+            if _port_busy(p):
+                self.fail(f"端口 {p} 已被占用 —— 先停掉占用它的进程再跑单测")
         hub_proc = subprocess.Popen(
             [sys.executable, os.path.join(PROJ, "scripts", "gate_hub.py"),
              "--data-dir", SANDBOX, "--port", str(PORT), "--dry-run",
