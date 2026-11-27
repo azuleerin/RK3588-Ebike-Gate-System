@@ -1370,8 +1370,10 @@ class Handler(BaseHTTPRequestHandler):
             # 页面里的默认地址由后端注入 —— 换网段只改后端一个常量
             self._send(200, PAGE.replace("__DEFAULT_RTSP__", DEFAULT_RTSP),
                        "text/html; charset=utf-8")
-        elif path == "/hub":
+        elif path == "/hub" or path == "/hub/" or path == "/hub/index.html":
             # ★ Phase 2: 4 路业务中枢的页面(经代理出去)
+            #   "/hub/" 也认 —— 现场有人手动在地址栏加个斜杠是很常见的,
+            #   404 一次就会让人以为功能坏了。
             self._proxy_hub("GET", "/")
             return
         elif path.startswith("/hub/api/"):

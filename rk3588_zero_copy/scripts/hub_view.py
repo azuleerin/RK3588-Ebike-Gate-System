@@ -203,11 +203,14 @@ def render_page(st: dict) -> bytes:
             "</table></div>"
             """<script>
 // ★ API 基址按【当前页面路径】现算 —— 独立跑中枢与经控制台反代都要能用。
-//   独立: http://127.0.0.1:18080/      -> /api
-//   反代: http://<ip>:8080/hub         -> /hub/api
+//   独立: http://127.0.0.1:18080/           -> /api
+//   独立: http://127.0.0.1:18080/index.html -> /api
+//   反代: http://<ip>:8080/hub              -> /hub/api
+//   反代: http://<ip>:8080/hub/index.html  -> /hub/api
 //   (这就是"最近通行事件"一直 404 的根因: 原来写死了 '/api/...')
-const _P = location.pathname.replace(/\\/+$/,'');
-const BASE = (_P === '' || _P.endsWith('.html')) ? '/api' : _P + '/api';
+let _P = location.pathname.replace(/\\/+$/,'');
+if (_P.endsWith('/index.html')) _P = _P.slice(0, -'/index.html'.length);
+const BASE = (_P === '') ? '/api' : _P + '/api';
 
 function say(id, txt, cls){const e=document.getElementById('msg-'+id);
   if(e){e.textContent=txt; e.className='msg '+(cls||'');}}
