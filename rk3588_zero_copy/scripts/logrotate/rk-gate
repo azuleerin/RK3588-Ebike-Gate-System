@@ -29,6 +29,59 @@
 #     ⇒ 想真的按小时轮转, 要改 logrotate.timer 的 OnCalendar(需要 root),
 #       不在本规则范围内。
 #
+# ★★ P-9 根治说明(2026-11-27, 必读):
+#
+#   本板有两套"日志搬运"机制, 业务日志必须同时躲开它们:
+#
+#   ① armbian-ramlog(/usr/lib/armbian/armbian-ramlog)
+#      第 12 行: HDD_LOG=/var/log.hdd
+#      第 50~55 行 syncToDisk : rsync -aXWv $RAM_LOG/ $HDD_LOG/   (RAM -> HDD)
+#      第 84~91 行 syncFromDisk: rsync -aXWv --delete $HDD_LOG/ $RAM_LOG/ (HDD -> RAM)
+#      第 151~158 行 postrotate: cat $file > /var/log/$file ; touch -r $file $dest
+#      —— /var/log(zram) 与 /var/log.hdd(真实盘 overlayroot)是【互为镜像】的两棵树。
+#      ★ 本板实测: 两棵树是【不同的挂载】(findmnt: /var/log = /dev/zram1,
+#        /var/log.hdd = overlayroot[/var/log]), 所以
+#        "find /var/log | truncate" 那条【够不着】/var/log.hdd。
+#   ② logrotate.service(/etc/systemd/system/logrotate.service)
+#      第 8 行: ExecStartPre=/usr/lib/armbian/armbian-ramlog write
+#      第 10 行: ExecStartPost=/usr/lib/armbian/armbian-ramlog postrotate
+#      —— 【每一次】logrotate 跑(每天一次, 或被 armbian-truncate-logs 强制触发)
+#        都会先做一次 RAM->HDD 的 rsync, 跑完再做一次 HDD->RAM 的拷贝。
+#   ③ armbian-truncate-logs(/usr/lib/armbian/armbian-truncate-logs, 每 15 分钟一次)
+#      第 30 行: logrotate --force /etc/logrotate.conf   (也会触发 ②)
+#      第 32 行: find /var/log -name '*.log' | truncate --size 0
+#
+#   ★★ 真正的坑(P-9 的根因; 与先前报告里"log.hdd 是 log 的子目录"的说法不同):
+#      业务日志在两棵树里【同名】, 于是 ② 的 RAM->HDD rsync 会:
+#        · 用 /var/log 里那份【陈旧】的副本覆盖掉 /var/log.hdd 上的【活】日志
+#        · rsync 落盘是"写临时文件 + rename 覆盖" -> 活日志的【旧 inode 被 unlink】
+#        · 而业务进程手里那个 fd 就指向了【已被 unlink 的旧 inode】
+#          (/proc/<pid>/fd/2 -> /var/log.hdd/rk-gate-error.log (deleted)),
+#          之后的日志全部写进无名的孤儿 inode, 路径上的文件从此不再更新
+#        · rsync -a 会保留 mtime, 所以路径上的文件的 mtime 也被"冻"在陈旧值
+#          -> 看门狗 L1(gate_watchdog.sh)判"整机心跳停了" -> 【假重启】
+#      实测证据(2026-11-27 核过):
+#        · /var/log/rk-gate-error.log 与 /var/log.hdd/rk-gate-error.log.1
+#          的 md5 完全相同(53e2f112b5e12b1b8e97533cff73abf7) —— 就是那次 rsync 盖出来的
+#        · /var/log/rk-gate-error.log 的 mtime 停在 Nov 23 19:01 —— postrotate 的
+#          `cat + touch -r` 把陈旧副本的 mtime 一起搬了回来
+#        · /var/log.hdd/armbian-ramlog.log 记着 Nov 27 00:27:14 那次
+#          "Syncing logs to storage", 文件清单里就有 rk-gate-error.log 等 6 个业务日志
+#
+#   ⇒ 根治: 业务日志目录必须【既不在 /var/log 树、也不在 /var/log.hdd 树】。
+#     现在是 /var/lib/rk-gate/logs(在 105G 的 overlayroot 上)。
+#     覆盖值放在【仓库外】的 gate.env.local 里(config/gate.env 是禁改文件),
+#     装 unit / logrotate 时由 logpath_render.sh 按 GATE_LOG_DIR 渲染路径。
+#     落地脚本: scripts/apply_p9_log_hardening.sh
+#
+# ★★ 必须 copytruncate(与上面那条同源, 但说的是轮转本身):
+#   systemd 的 StandardOutput=append: 是【打开着的 fd】。logrotate 默认的
+#   "create" 是【改名 + 新建】, 改名之后 systemd 手里那个 fd 还指着被改名的
+#   老 inode —— 日志会继续写进 .1, 新文件永远是空的。
+#   copytruncate = 复制内容后把原文件清零, 同一个 inode, 写入方无感。
+#   ★ copytruncate 不会引起看门狗误判: truncate 会刷新 mtime,
+#     路径上的 mtime 永远是新鲜的(单测: tests/test_watchdog_l1.py)。
+#
 # ★ 改 GATE_LOG_DIR 后要同步改这里, 并重新跑 install_gate_service.sh
 #   (它会按 GATE_LOG_DIR 重写本文件里的路径).
 #
@@ -48,6 +101,7 @@
 /var/log/rk-gate.log
 /var/log/rk-gate-error.log
 /var/log/rk-gate-watchdog.log
+/var/log/rk-gate-fanout.log
 {
     hourly
     rotate 12
@@ -59,7 +113,7 @@
     delaycompress
     su root root
     postrotate
-        chown seeed:root /var/log/rk-gate.log.1 /var/log/rk-gate-error.log.1 /var/log/rk-gate-watchdog.log.1 2>/dev/null || true
-        chmod 0640 /var/log/rk-gate.log.1 /var/log/rk-gate-error.log.1 /var/log/rk-gate-watchdog.log.1 2>/dev/null || true
+        chown seeed:root /var/log/rk-gate.log.1 /var/log/rk-gate-error.log.1 /var/log/rk-gate-watchdog.log.1 /var/log/rk-gate-fanout.log.1 2>/dev/null || true
+        chmod 0640 /var/log/rk-gate.log.1 /var/log/rk-gate-error.log.1 /var/log/rk-gate-watchdog.log.1 /var/log/rk-gate-fanout.log.1 2>/dev/null || true
     endscript
 }

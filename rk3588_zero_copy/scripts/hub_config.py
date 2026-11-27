@@ -37,6 +37,51 @@ DRAFT_FIELDS = ("rtsp_url", "detect_enabled", "tripwire")
 # 需要重启时提示给用户的那句话(页面与接口共用)
 RESTART_HINT = "已保存草稿配置，如需生效请应用重启 rk-gate"
 
+# 仓库内的生产配置 + 仓库外的外挂配置(覆盖用)
+GATE_ENV_REPO = os.path.join("config", "gate.env")
+GATE_ENV_LOCAL = "/home/seeed/.config/rk-gate/gate.env.local"
+
+
+def read_env_file(path: str) -> dict:
+    """读一份 KEY=VALUE 配置(只读数据, 不执行)。"""
+    out = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                k, _, v = line.partition("=")
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                out[k.strip()] = v
+    except OSError:
+        pass
+    return out
+
+
+def resolve_env(proj_root: str) -> dict:
+    """config/gate.env + 仓库外的 gate.env.local 合并(后者覆盖前者)。
+
+    ★ 与 scripts/gate_env_local.sh 的覆盖规则一致 —— 两边必须一致,
+      否则看门狗盯的目录和控制台读的目录会不是同一个。
+    ★ P-9(2026-11-27): 日志目录迁到 /var/lib/rk-gate/logs, 而
+      config/gate.env 是【Git 跟踪的禁改文件】, 覆盖值只能放外挂文件。
+    """
+    env = read_env_file(os.path.join(proj_root, GATE_ENV_REPO))
+    local = os.environ.get("GATE_ENV_LOCAL", GATE_ENV_LOCAL)
+    env.update(read_env_file(local))
+    return env
+
+
+def default_error_log(proj_root: str) -> str:
+    """日志尾部事件的默认来源: $GATE_LOG_DIR/rk-gate-error.log。"""
+    d = (resolve_env(proj_root).get("GATE_LOG_DIR") or "/var/log").strip()
+    return os.path.join(d, "rk-gate-error.log")
+
 
 class DraftConfig:
     """4 路配置的草稿层。"""

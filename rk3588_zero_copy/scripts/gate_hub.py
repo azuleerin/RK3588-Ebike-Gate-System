@@ -45,7 +45,7 @@ from drivers.led_driver import (LedDriver, PLATE_UNKNOWN, build_display,  # noqa
                                 complete_plate)
 from drivers.relay_driver import RelayDriver  # noqa: E402
 from hub_audit import AuditDB  # noqa: E402
-from hub_config import DraftConfig  # noqa: E402
+from hub_config import DraftConfig, default_error_log  # noqa: E402
 from hub_counter import Counter, today  # noqa: E402
 from hub_inputs import LogTailWatcher, MqttWatcher  # noqa: E402
 from hub_view import render_page  # noqa: E402
@@ -385,7 +385,8 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--data-dir", default=DEFAULT_DATA_DIR)
     ap.add_argument("--channels", default="")
-    ap.add_argument("--log", default="/var/log.hdd/rk-gate-error.log")
+    ap.add_argument("--log", default="",
+                    help="日志尾部来源(默认取 GATE_LOG_DIR/rk-gate-error.log)")
     ap.add_argument("--mqtt-host", default="")
     ap.add_argument("--mqtt-port", type=int, default=1883)
     ap.add_argument("--dry-run", action="store_true",
@@ -422,7 +423,9 @@ def main() -> int:
 
     threading.Thread(target=daily_scheduler, args=(hub,), daemon=True).start()
     if not args.no_log_tail:
-        LogTailWatcher(args.log, hub).start()
+        log_path = args.log or default_error_log(os.path.dirname(_HERE))
+        LogTailWatcher(log_path, hub).start()
+        print(f"[hub] 日志尾部来源: {log_path}", flush=True)
     if args.mqtt_host:
         sn = cfg.device().get("sn", "RK3588-GATE-01")
         MqttWatcher(args.mqtt_host, args.mqtt_port,

@@ -981,6 +981,23 @@ def gate_log_dir(env: dict) -> str:
     return d or GATE_LOG_DIR_FALLBACK
 
 
+def gate_env_with_local(path: str, local_path: str = "") -> dict:
+    """config/gate.env + 仓库外的 gate.env.local 合并。
+
+    ★ 为什么要合并: 2026-11-27(P-9)把业务日志目录迁到了
+      /var/lib/rk-gate/logs, 而 config/gate.env 是【Git 跟踪的禁改文件】,
+      覆盖值只能放在仓库外的 gate.env.local 里(与 RTSP 凭据同一个机制)。
+      合并顺序: 先读仓库内的, 再用外挂的同名键覆盖(与 scripts/gate_env_local.sh
+      的行为一致)。
+    """
+    env = read_gate_env(path)
+    if not local_path:
+        local_path = os.environ.get(
+            "GATE_ENV_LOCAL", "/home/seeed/.config/rk-gate/gate.env.local")
+    env.update(read_gate_env(local_path))
+    return env
+
+
 # ---------------------------------------------------------------------------
 # 尾部定长读取 —— IO 红线的唯一入口
 # ---------------------------------------------------------------------------
@@ -1081,7 +1098,7 @@ def parse_gate_state() -> dict:
         "updated_at": ...
       }
     """
-    env = read_gate_env(GATE_ENV_FILE)
+    env = gate_env_with_local(GATE_ENV_FILE)
     log_dir = gate_log_dir(env)
     err_log = os.path.join(log_dir, "rk-gate-error.log")
     alert_log = os.path.join(log_dir, "rk-gate-alerts.log")
@@ -2774,7 +2791,7 @@ def main() -> int:
         GATE_ENV_FILE = os.path.join(os.path.dirname(here), "config", "gate.env")
     else:
         GATE_ENV_FILE = os.path.abspath(args.gate_env)
-    gate_env = read_gate_env(GATE_ENV_FILE)
+    gate_env = gate_env_with_local(GATE_ENV_FILE)
 
     # ---- 设备号: 命令行 > gate.env 的 GATE_SN > 演示链路老默认 ----
     sn = (args.sn or "").strip() or (gate_env.get("GATE_SN") or "").strip() or "rk3588-01"
