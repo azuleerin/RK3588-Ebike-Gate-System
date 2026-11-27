@@ -45,8 +45,14 @@ MARK="$STATE_DIR/systemd_managed"
 RUN_DIR=/run/rk-gate
 LOCK=$RUN_DIR/rk-gate.lock
 
-UNITS=(rk-gate.service rk-gate-watchdog.service rk-collect-crash.service)
+UNITS=(rk-gate.service rk-gate-watchdog.service rk-collect-crash.service
+       rk-gate-fanout.service)
 LOGROTATE_SRC="$SRC/logrotate/rk-gate"
+# ★ drop-in 目录: rk-gate 依赖本地中继的那条(10-fanout.conf)
+#   必须一起装 —— 仓库里有模板但没装到 /etc, 线上是当初手工 cp 的,
+#   换板/重装就会丢(2026-11-27 核查发现)。
+DROPIN_SRC="$SRC/systemd/rk-gate.service.d/10-fanout.conf"
+DROPIN_DST_DIR="$UNIT_DIR/rk-gate.service.d"
 
 DO_INSTALL=1
 DO_UNINSTALL=0
@@ -76,6 +82,12 @@ if [ ! -r "$ENV_FILE" ]; then
 fi
 # shellcheck disable=SC1090
 . "$ENV_FILE"
+# ★ 2026-11-27(P-9): 也要加载【仓库外】的外挂配置 ——
+#   日志目录的最终值可能来自 /home/seeed/.config/rk-gate/gate.env.local
+#   (config/gate.env 是 Git 跟踪的禁改文件, 覆盖值只能放外挂文件)。
+#   装出来的 unit 与 logrotate 规则要按【最终生效的】日志目录渲染。
+# shellcheck disable=SC1091
+[ -r "$SRC/gate_env_local.sh" ] && . "$SRC/gate_env_local.sh"
 
 LOG_DIR="${GATE_LOG_DIR:-/var/log}"
 SVC_USER="${GATE_SERVICE_USER:-seeed}"
@@ -98,7 +110,7 @@ echo "==========================================================="
 if [ "$DO_UNINSTALL" = "1" ]; then
     echo ""
     echo "[1/6] 停服务并取消开机自启"
-    for u in rk-gate.service rk-gate-watchdog.service; do
+    for u in rk-gate.service rk-gate-watchdog.service rk-gate-fanout.service; do
         systemctl disable --now "$u" 2>&1 | sed 's/^/    /' || true
     done
     systemctl stop rk-collect-crash.service 2>/dev/null || true
@@ -114,6 +126,10 @@ if [ "$DO_UNINSTALL" = "1" ]; then
             rm -rf "$d" && echo "    删 $d"
         fi
     done
+    # ★ /etc 下的 drop-in 也要删(脚本自述"绝不残留", 这里补齐)
+    if [ -d "$DROPIN_DST_DIR" ]; then
+        rm -rf "$DROPIN_DST_DIR" && echo "    删 $DROPIN_DST_DIR"
+    fi
 
     echo "[3/6] 删除 logrotate 规则"
     [ -f "$LOGROTATE_DIR/rk-gate" ] && rm -f "$LOGROTATE_DIR/rk-gate" && echo "    删 $LOGROTATE_DIR/rk-gate"
@@ -176,7 +192,8 @@ echo ""
 echo "[2/6] 预建日志文件并赋权 (属主 $SVC_USER)"
 mkdir -p "$LOG_DIR"
 for f in rk-gate.log rk-gate-error.log rk-gate-watchdog.log \
-         rk-gate-alerts.log rk-gate-crash.log rk-gate-preflight.log; do
+         rk-gate-alerts.log rk-gate-crash.log rk-gate-preflight.log \
+         rk-gate-fanout.log; do
     p="$LOG_DIR/$f"
     if [ ! -e "$p" ]; then
         touch "$p"
@@ -211,6 +228,14 @@ for u in "${UNITS[@]}"; do
         echo "    清理遗留 drop-in: $d"
     fi
 done
+
+# ★ 装 drop-in: rk-gate 依赖本地中继(Phase 1)
+#   没有它, rk-gate 与中继就没有顺序关系 —— 中继慢起 1 秒, 4 路就开不了源。
+#   用的是 Wants(不是 Requires): 中继崩了不应该把业务一起停掉。
+[ -f "$DROPIN_SRC" ] || { echo "    ★ 缺 drop-in 源文件: $DROPIN_SRC" >&2; exit 1; }
+mkdir -p "$DROPIN_DST_DIR"
+install -m 0644 "$DROPIN_SRC" "$DROPIN_DST_DIR/10-fanout.conf"
+echo "    -> $DROPIN_DST_DIR/10-fanout.conf"
 
 echo ""
 echo "[4/6] 拷贝 logrotate 规则"
@@ -259,16 +284,33 @@ echo ""
 echo "[6/6] daemon-reload + enable"
 systemctl daemon-reload
 if [ "$DO_START" = "1" ]; then
-    systemctl enable rk-gate.service rk-gate-watchdog.service 2>&1 | sed 's/^/    /'
+    # ★ 中继也要 enable: 板子重启后 4 路真实 RTSP 要能自己拉起来。
+    systemctl enable rk-gate.service rk-gate-watchdog.service \
+        rk-gate-fanout.service 2>&1 | sed 's/^/    /'
     # ★ 用 restart 而不是 start —— start 对【已经在跑】的服务是空操作,
     #   改了 gate.env / unit 之后重装, 配置就不会生效(踩过)。
     #   restart 对没跑的服务等价于 start。
+    # ★ 顺序: 中继先起来, 再起业务(rk-gate 侧有 After=rk-gate-fanout.service,
+    #   这里再显式排一次, 免得 restart 的时候两边抢)。
+    # ★ 中继的源地址(真实相机的 RTSP)在仓库外:
+    #   /home/seeed/.config/rk-gate/real_rtsp.url
+    #   没有它就别去重启中继 —— 回滚到 MP4 模式时那个文件可能本来就不存在,
+    #   这时重启中继只会让它起不来并反复重试(业务不受影响: rk-gate 侧是
+    #   Wants= 不是 Requires=, 中继缺失/起不来都不挡业务启动)。
+    _fanout_src=/home/seeed/.config/rk-gate/real_rtsp.url
+    if [ -r "$_fanout_src" ]; then
+        systemctl restart rk-gate-fanout.service
+    else
+        echo "    跳过重启 rk-gate-fanout (没有 $_fanout_src, 中继没有源地址)"
+        echo "    ★ 回滚到 MP4 模式时这是正常的; rk-gate 用 Wants=, 不依赖中继"
+    fi
     systemctl restart rk-gate.service
     systemctl restart rk-gate-watchdog.service
     sleep 3
     echo ""
     echo "    状态:"
     systemctl --no-pager --lines=0 status rk-gate.service 2>&1 | head -6 | sed 's/^/    /'
+    systemctl --no-pager --lines=0 status rk-gate-fanout.service 2>&1 | head -4 | sed 's/^/    /'
     systemctl --no-pager --lines=0 status rk-gate-watchdog.service 2>&1 | head -4 | sed 's/^/    /'
 else
     systemctl enable rk-gate.service rk-gate-watchdog.service 2>&1 | sed 's/^/    /'

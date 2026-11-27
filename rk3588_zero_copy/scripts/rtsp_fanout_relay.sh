@@ -47,6 +47,14 @@ SRC_FILE="${FANOUT_SOURCE_FILE:-/home/seeed/.config/rk-gate/real_rtsp.url}"
 
 PID_FILE=/tmp/rtsp_fanout.pid
 LOG_FILE=/tmp/rtsp_fanout.log
+# ★ 2026-11-27(P-9): systemd 托管的那个中继, 日志在【实际日志目录】里,
+#   不是写死的 /var/log.hdd —— 那里是 armbian-ramlog 的镜像目录,
+#   业务日志放那儿会被 rsync 覆盖(P-9 的根因)。
+#   同样的覆盖机制在 gate.env.local 里, 读不到就用 /var/log 兜底。
+GATE_ENV_LOCAL="${GATE_ENV_LOCAL:-/home/seeed/.config/rk-gate/gate.env.local}"
+GATE_LOG_DIR=""
+[ -r "$GATE_ENV_LOCAL" ] && GATE_LOG_DIR=$(sed -n 's/^GATE_LOG_DIR=//p' "$GATE_ENV_LOCAL" | tail -1)
+FANOUT_LOG="${GATE_LOG_DIR:-/var/log}/rk-gate-fanout.log"
 
 usage() {
     sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
@@ -154,7 +162,7 @@ status)
             ss -tn 2>/dev/null | grep -c ":$PORT " | xargs echo "[relay] 本地 $PORT 上的连接数:"
         fi
         echo "[relay] 日志尾部:"
-        tail -5 /var/log.hdd/rk-gate-fanout.log 2>/dev/null | sed 's/^/    /'
+        tail -5 "$FANOUT_LOG" 2>/dev/null | sed 's/^/    /'
         exit 0
     fi
     echo "[relay] 状态: 未运行"
