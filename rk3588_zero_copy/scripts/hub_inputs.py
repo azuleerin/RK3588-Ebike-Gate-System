@@ -6,11 +6,30 @@
   这里放的是"从外部世界拿事件"的两条通道, 与计数/审计核心无关。
 
 两条通道:
-  ① LogTailWatcher —— 消费 rk_gate 的 rk-gate-error.log 里的车牌行
-     "[chN] [车牌] track=NN ... -> "车牌""
+  ① LogTailWatcher —— 消费 rk_gate 的 rk-gate-error.log 里的两类行
+     a) 过线事件 "[Tripwire] ch1 进 track=12 cls=1 @(x,y) -> IN"
+        (格式见 src/rk_base/tripwire.cc:324)
+     b) 车牌事件 "[ch1] [车牌] track=12 cls=1 score=0.00 ... -> "A339058""
+        (格式见 src/gate_main.cc:1363)
   ② MqttWatcher    —— 订阅 device/<sn>/message/up/tripwire, 收板端计数快照
-     (载荷格式见 rk3588_zero_copy/src/rk_base/tripwire.cc:431 的 build_json)
+     (载荷格式见 src/rk_base/tripwire.cc:431 的 build_json)
      ★ 只做【对账与告警】, 不覆盖中枢自己的计数。
+
+★★★ 计数口径(2026-11-27 现场实测打出来的硬规矩) ★★★
+  rk_gate 的 [车牌] 行是【每帧都可能打】的, 绝大多数是背景噪声被 OCR
+  认成了字。2026-11-27 在生产日志里实测到 168 条 [车牌] 行, 长这样:
+      [ch1] [车牌] track=1288 ... score=0.00 ... -> "。"
+      [ch3] [车牌] track=1222 ... score=0.34 ... -> "大"
+      [ch1] [车牌] track=1296 ... score=0.00 ... -> "aaar"
+  老逻辑"见到非空就当一次过线" -> 今日计数被噪声顶到几百, 屏幕上还会冒出
+  "苏N。" 这种内容。
+  ⇒ 所以【日志尾部这一路】只有满足下面之一才算一次真事件:
+      ① 是 [Tripwire] 过线行(板端真的判定了过线); 或
+      ② 是 [车牌] 行【且】OCR 分 >= PLATE_MIN_SCORE【且】车牌格式合法
+         (格式规则见 drivers/led_driver.py 的 is_valid_plate)
+  其余一律【吞掉并计数】, 不计数、不上屏。
+  ★ 另加【同 track_id 去重】: 同一辆车在视野里会连打几十行同 track_id 的
+    [车牌] 行, 不去重的话一辆车能被记几十次。
 
 ★ MQTT 用最原始的 MQTT 3.1.1 over TCP 实现(CONNECT/SUBSCRIBE/PUBLISH 解析),
   零第三方依赖 —— 板上不一定装了 paho。
@@ -25,7 +44,27 @@ import sys
 import threading
 import time
 
-PLATE_RE = re.compile(r"\[(ch[0-9])\]\s*\[车牌\]\s*track=(\d+).*?->\s*\"([^\"]*)\"")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "drivers"))
+from drivers.led_driver import clean_plate, is_valid_plate  # noqa: E402
+
+# ★ [车牌] 行: [ch1] [车牌] track=1288 cls=1 score=0.00 box=... -> "."
+PLATE_RE = re.compile(
+    r"\[(ch[0-9])\]\s*\[车牌\]\s*track=(\d+)\s+cls=(\d+)\s+score=([0-9.]+)"
+    r".*?->\s*\"([^\"]*)\"")
+# ★ [Tripwire] 行: [Tripwire] ch1 进 track=1288 cls=1 @(0,100) -> IN
+TRIPWIRE_RE = re.compile(
+    r"\[Tripwire\]\s*(ch[0-9])\s+(进|出)\s+track=(\d+)\s+cls=(\d+)")
+
+# ★ OCR 置信度阈值。
+#   依据(现场实测, 不臆造): 生产日志里 168 条 [车牌] 行的 score 分布是
+#     157 条 score=0.00, 11 条在 0.14~0.37 之间 —— 最高 0.37, 且【全部】
+#     是噪声(。/ 大 / K / aaar)。所以 0.50 能挡住全部已观测噪声。
+#   ★ 注意: 真正的第一道闸是【车牌格式校验】(is_valid_plate), 那 168 条
+#     噪声本来就一条都过不了; 分数阈值只是第二道保险, 且可通过环境变量调。
+PLATE_MIN_SCORE = float(os.environ.get("HUB_PLATE_MIN_SCORE", "0.50"))
+
+# ★ 同 track_id 去重窗口(秒): 同一辆车在视野里的几十行只算一次
+TRACK_DEDUP_SEC = float(os.environ.get("HUB_TRACK_DEDUP_SEC", "60"))
 
 
 class LogTailWatcher(threading.Thread):
@@ -37,10 +76,77 @@ class LogTailWatcher(threading.Thread):
         self.hub = hub
         self.stop_evt = threading.Event()
         self.pos = 0
+        # track_id -> 最近一次【已放行】事件的时间戳(去重用)
+        self._seen_tracks = {}
+        # track_id -> 该轨迹最近一次【合法车牌】(给 [Tripwire] 行补车牌用)
+        self._track_plate = {}
+        self._lock = threading.Lock()
 
     def stop(self) -> None:
         self.stop_evt.set()
 
+    # ------------------------------------------------------------------
+    def _bump(self, key: str, n: int = 1) -> None:
+        with self._lock:
+            self.hub.input_stats[key] = self.hub.input_stats.get(key, 0) + n
+
+    # ------------------------------------------------------------------
+    def _parse(self, line: str):
+        """一行日志 -> 事件 dict; 不算事件就返回 None。"""
+        m = TRIPWIRE_RE.search(line)
+        if m:
+            cid, direc, track, _cls = m.group(1), m.group(2), m.group(3), m.group(4)
+            # ★ 日志里的方向是【中文】"进"/"出"(src/rk_base/tripwire.cc:325),
+            #   而通道配置与联锁判定用的是【英文】in/out —— 必须在这里换算,
+            #   否则联锁会永远判"方向不匹配", 抬杆一次都不触发。
+            direction = "in" if direc == "进" else "out"
+            with self._lock:
+                plate = self._track_plate.get((cid, track), "")
+            return {"channel_id": cid, "track_id": track, "direction": direction,
+                    "plate": plate, "source": "tripwire"}
+
+        m = PLATE_RE.search(line)
+        if not m:
+            return None
+        cid, track, _cls, score_s, raw = (m.group(1), m.group(2), m.group(3),
+                                          m.group(4), m.group(5))
+        try:
+            score = float(score_s)
+        except ValueError:
+            score = 0.0
+        # ---- 第一道闸: OCR 分数 ----
+        if score < PLATE_MIN_SCORE:
+            self._bump("suppressed_low_score")
+            return None
+        # ---- 第二道闸: 车牌格式 ----
+        if not is_valid_plate(clean_plate(raw)):
+            self._bump("suppressed_bad_plate")
+            return None
+        with self._lock:
+            self._track_plate[(cid, track)] = raw
+        return {"channel_id": cid, "track_id": track, "plate": raw,
+                "score": score, "source": "plate"}
+
+    # ------------------------------------------------------------------
+    def _dedup(self, ev: dict) -> bool:
+        """同 (通道, track_id) 在窗口内只放行一次。返回 True = 放行。"""
+        key = (ev.get("channel_id", ""), ev.get("track_id", ""))
+        now = time.time()
+        with self._lock:
+            last = self._seen_tracks.get(key)
+            if last is not None and (now - last) < TRACK_DEDUP_SEC:
+                self.hub.input_stats["suppressed_dup_track"] = \
+                    self.hub.input_stats.get("suppressed_dup_track", 0) + 1
+                return False
+            self._seen_tracks[key] = now
+            # 顺手清掉过期的, 免得 dict 无限涨
+            if len(self._seen_tracks) > 512:
+                cut = now - TRACK_DEDUP_SEC
+                for k in [k for k, v in self._seen_tracks.items() if v < cut]:
+                    self._seen_tracks.pop(k, None)
+        return True
+
+    # ------------------------------------------------------------------
     def run(self):
         while not self.stop_evt.is_set():
             try:
@@ -63,11 +169,13 @@ class LogTailWatcher(threading.Thread):
             chunk = f.read()
             self.pos = f.tell()
         for line in chunk.splitlines():
-            m = PLATE_RE.search(line)
-            if m and m.group(3).strip():
-                self.hub.handle_event({"channel_id": m.group(1),
-                                       "track_id": m.group(2),
-                                       "plate": m.group(3)})
+            ev = self._parse(line)
+            if ev is None:
+                continue
+            if not self._dedup(ev):
+                continue
+            self._bump("accepted")
+            self.hub.handle_event(ev)
 
 
 class MqttWatcher(threading.Thread):

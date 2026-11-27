@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import socket
 import sys
 import time
@@ -240,25 +241,110 @@ import os  # noqa: E402  (放最后是为了上面 _Rs485Transport 里能用)
 
 
 # ---------------------------------------------------------------------------
-# 车牌补全 + 4 行上屏模板
+# 车牌清洗 / 校验 / 补全 + 4 行上屏模板
 # ---------------------------------------------------------------------------
+# ★★★ 为什么要有这一层严格校验(2026-11-27 现场实测打出来的):
+#
+#   rk_gate 的 [车牌] 日志行是【每帧都可能打】的, 里面绝大多数是
+#   【背景噪声被 OCR 认成了字】。2026-11-27 现场实测 168 条 [车牌] 行,
+#   识别结果长这样:
+#       [ch1] [车牌] track=1288 ... score=0.00 ... -> "。"
+#       [ch3] [车牌] track=1222 ... score=0.34 ... -> "大"
+#       [ch1] [车牌] track=1296 ... score=0.00 ... -> "aaar"
+#   也就是说: "。" / "大" / "K" / "aaar" 这类【单标点、单零碎汉字、
+#   背景噪点】都会流进业务中枢。
+#   老逻辑 complete_plate() 见到非汉字开头就无脑补 "苏N" ->
+#   屏幕上会冒出 "苏N。" 这种内容, 计数也被噪声顶起来。
+#
+# ★ 所以规则收紧成两条:
+#   ① 【只有后缀合法时才补前缀】: 清洗后 5~7 位、且只含 [A-Z0-9] 才算合法。
+#      "A339058" -> "苏N·A339058"(7 位, 合法)
+#      "。" / "品" / "Ca" / "aaar" -> 一律判【无有效车牌】
+#   ② 【判为无有效车牌时返回空串】, 由调用方显示 "未识别",
+#      绝不允许把噪声补成 "苏N。" 上屏。
+# ---------------------------------------------------------------------------
+PLATE_UNKNOWN = "未识别"      # 无有效车牌时的上屏文案
+PLATE_BODY_MIN = 5            # 车牌后缀最少 5 位
+PLATE_BODY_MAX = 7            # 车牌后缀最多 7 位(新能源牌 8 位总长)
+_PLATE_BODY_RE = re.compile(r"^[A-Z0-9]{%d,%d}$" % (PLATE_BODY_MIN, PLATE_BODY_MAX))
+# 归一化时要抹掉的字符: 空白 + 我们自己显示时用的间隔号
+_NOISE_CHARS = " \t\r\n　·•-"
+
+
 def _is_cjk(ch: str) -> bool:
     return "一" <= ch <= "鿿"
 
 
-def complete_plate(plate: str, default_prefix: str = "苏N") -> str:
-    """残缺车牌自动补前缀。
+def clean_plate(plate: str) -> str:
+    """把 OCR 原始串清洗成【规范车牌候选】。
 
-    ★ 现场的检测器经常只报出【省简称缺失】的车牌(例如 "A339058",
-      正常应该是 "苏N" 打头)。规则:
-        · 第一个字符是汉字 -> 认为省份简称在, 原样保留(去掉多余的 "·")
-        · 第一个字符不是汉字 -> 补上默认前缀, 中间用 "·" 分隔
+    ★ 只做三件事, 且都是"无损"的:
+        ① 去掉空白与我们自己用的间隔号("·")  —— 它们不是车牌的一部分
+        ② ASCII 字母转大写(OCR 常把 "a" 认成 "A")  —— 不影响汉字
+        ③ 首尾去空白
+    ★ 【不】做的事: 不删标点、不删汉字、不截断长度。
+      那些都是"判为无效"的依据 —— 悄悄删掉会让噪声混进合法车牌。
     """
-    p = (plate or "").strip().replace("·", "").replace(" ", "")
+    p = plate or ""
+    for ch in _NOISE_CHARS:
+        p = p.replace(ch, "")
+    return p.strip().upper()
+
+
+def split_province(cleaned: str) -> tuple:
+    """把清洗后的车牌串拆成 (省份简称, 车牌主体)。
+
+    ★ 车牌的省份简称是【汉字 + 字母】两个字符(苏N / 京A / 粤B),
+      主体是后面的 5~7 位。所以:
+        "苏NA33905"  -> ("苏N", "A33905")
+        "苏NA339058" -> ("苏N", "A339058")
+        "苏N"        -> ("苏",  "N")      主体只有 1 位 -> 后面判无效
+        "A339058"    -> ("",   "A339058") 没有省份 -> 可补前缀
+    """
+    if not cleaned or not _is_cjk(cleaned[0]):
+        return "", cleaned
+    body = cleaned[1:]
+    # 省份简称的第二个字符是字母时, 把它算进省份里(剩下的才是主体)
+    if len(body) >= 2 and body[0].isalpha():
+        return cleaned[:2], body[1:]
+    return cleaned[:1], body
+
+
+def is_valid_plate(cleaned: str) -> bool:
+    """严格车牌格式校验(输入必须已经过 clean_plate)。
+
+    · 主体必须 5~7 位、且只含 [A-Z0-9]
+    · 有省份简称时, 省份本身不参与长度计算(苏N + A33905 是合法的)
+    · 没有省份简称时, 整串就是主体(可以补前缀)
+    """
+    if not cleaned:
+        return False
+    _prov, body = split_province(cleaned)
+    return bool(_PLATE_BODY_RE.match(body))
+
+
+def complete_plate(plate: str, default_prefix: str = "苏N") -> str:
+    """残缺车牌自动补前缀 —— 【只在后缀合法时才补】。
+
+    ★ 返回空串 = "无有效车牌", 调用方应显示 PLATE_UNKNOWN(未识别)。
+      这是与老实现最大的区别: 老实现对任何非空输入都补前缀,
+      于是噪声被补成了 "苏N。"。
+    ★ 幂等: complete_plate(complete_plate(x)) == complete_plate(x)
+      (带间隔号的写法会原样保留间隔号)
+    """
+    raw = plate or ""
+    p = clean_plate(raw)
     if not p:
-        return default_prefix
+        return ""
     if _is_cjk(p[0]):
+        # 省份简称已经在 —— 但主体不合规照样判无效(不"将就放行")
+        if not is_valid_plate(p):
+            return ""
+        if "·" in raw and default_prefix and p.startswith(default_prefix):
+            return default_prefix + "·" + p[len(default_prefix):]
         return p
+    if not is_valid_plate(p):
+        return ""
     return f"{default_prefix}·{p}"
 
 
@@ -266,6 +352,7 @@ def build_display(location: str, plate: str, direction: str, counts: dict,
                   default_prefix: str = "苏N") -> list:
     """4 行上屏模板: 地点 / 车牌 / 通行提示 / 今日进出计数。"""
     full = complete_plate(plate, default_prefix)
+    plate_line = f"车牌: {full}" if full else f"车牌: {PLATE_UNKNOWN}"
     if direction == "in":
         tip = "欢迎光临"
     elif direction == "out":
@@ -276,7 +363,7 @@ def build_display(location: str, plate: str, direction: str, counts: dict,
     total_out = int(counts.get("out", 0))
     return [
         f"地点: {location}",
-        f"车牌: {full}",
+        plate_line,
         f"提示: {tip}",
         f"今日 进{total_in} 出{total_out}",
     ]

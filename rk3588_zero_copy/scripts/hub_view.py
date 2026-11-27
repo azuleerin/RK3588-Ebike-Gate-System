@@ -6,23 +6,73 @@
   视图是"外围关注点", 不该把核心逻辑挤出行数预算。
 
 ★ 零第三方依赖: 纯 HTML + 原生 JS, 不引 CSS 框架, 不引 JS 框架。
+
+★★★ 2026-11-27 修掉的 4 个"人工验货"问题(都在这个文件里) ★★★
+  ① 「最近通行事件」永远显示 {"error": "not found"}
+     根因: 页面里的 fetch 写死了 '/api/...' 这类【绝对路径】。页面经
+     web_console 反代后挂在 '/hub' 下, 浏览器的 '/api/records' 打到的是
+     【控制台】而不是【中枢】—— 控制台没有这个路由, 于是 404。
+     修法: API 基址在页面里【按 location.pathname 现算】——
+         独立跑中枢(/)      -> /api
+         经控制台反代(/hub)  -> /hub/api
+     见页面里的 BASE 常量。
+ ② 页面上到处是 Python 原始字典文本({'x1': ..., } {'ts': ...})
+     根因: 渲染时直接 str(dict) 塞进 <pre>。
+     修法: 全部改成中文表格 / 键值对。
+ ③ AI检测开关 / RTSP 地址 / 绊线坐标 是【只读展示】, 改不了
+     修法: 升级成真正的可编辑控件, 并区分
+         · 热生效字段(地点/方向/计数开关/抬杆开关) -> 点保存立即生效
+         · 需重启字段(AI检测/RTSP地址/绊线坐标)   -> 保存成草稿,
+           用 render_channels_to_env.py 校验合法性, 提示
+           "已保存草稿配置，如需生效请应用重启 rk-gate"
+ ④ 现场看不到当前相机画面, 没法照着画绊线
+     修法: 「刷新实景抓拍」按钮 —— 点一次抓 1 帧 JPEG(不常驻拉流)。
 """
 from __future__ import annotations
 
+import html
 import re
 
 HTML_HEAD = """<!doctype html><html><head><meta charset="utf-8">
 <title>门禁业务中枢</title><style>
 body{font-family:system-ui,sans-serif;margin:16px;background:#0f1115;color:#e6e6e6}
-h1{font-size:20px}.cards{display:flex;gap:12px;flex-wrap:wrap}
-.card{background:#1a1d23;border:1px solid #2a2f38;border-radius:8px;padding:12px;width:330px}
-.card h2{font-size:16px;margin:0 0 8px}.row{font-size:13px;margin:3px 0}
-label{font-size:12px;color:#9aa4b2}input,select{width:100%;margin-top:2px;
-background:#0f1115;border:1px solid #333;color:#eee;padding:4px;border-radius:4px}
+h1{font-size:20px;margin:0 0 10px}h2{font-size:16px;margin:0 0 8px}
+h3{font-size:15px;margin:18px 0 6px}
+.bar{background:#161a21;border:1px solid #2a2f38;border-radius:8px;padding:10px;
+ margin-bottom:12px;font-size:13px;line-height:1.8}
+.bar b{color:#7dd3fc}
+.cards{display:flex;gap:12px;flex-wrap:wrap}
+.card{background:#1a1d23;border:1px solid #2a2f38;border-radius:8px;padding:12px;width:340px}
+.row{font-size:13px;margin:4px 0;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.row>label{font-size:12px;color:#9aa4b2;min-width:76px}
+input,select{background:#0f1115;border:1px solid #333;color:#eee;padding:4px;
+ border-radius:4px;font-size:12px}
+input[type=text]{width:210px}input[type=number]{width:74px}
+.hot{border-left:3px solid #3a6;padding-left:8px}
+.draft{border-left:3px solid #b45309;padding-left:8px;margin-top:6px}
+.tagnote{font-size:11px;color:#f59e0b}
+.hint{font-size:11px;color:#8b949e}
 button{margin-top:8px;padding:6px 10px;border-radius:4px;border:1px solid #3a6;
-background:#1d4ed8;color:#fff;cursor:pointer}button.warn{background:#b45309}
-pre{background:#0b0d10;padding:10px;border-radius:6px;font-size:12px;overflow:auto}
+ background:#1d4ed8;color:#fff;cursor:pointer;font-size:13px}
+button.warn{background:#b45309}button.ghost{background:#263041}
+table{border-collapse:collapse;font-size:13px;width:100%;background:#14171d;
+ border:1px solid #2a2f38;border-radius:6px;overflow:hidden}
+th,td{border-bottom:1px solid #232833;padding:5px 8px;text-align:left;
+ white-space:nowrap}
+th{background:#1b1f27;color:#9aa4b2;font-weight:600}
+pre{background:#0b0d10;padding:10px;border-radius:6px;font-size:12px;overflow:auto;
+ margin:0;line-height:1.6}
+.msg{margin-top:8px;font-size:12px;min-height:16px}
+.ok{color:#4ade80}.warntxt{color:#fbbf24}.err{color:#f87171}
+img.snap{width:100%;max-width:320px;border:1px solid #333;border-radius:6px;
+ margin-top:6px;display:block}
+#evwrap{max-height:340px;overflow:auto}
 </style></head><body>"""
+
+
+def esc(s) -> str:
+    """HTML 转义 —— 页面上任何来自配置/日志的文本都要过一遍。"""
+    return html.escape(str(s if s is not None else ""), quote=True)
 
 
 def mask_url(url: str) -> str:
@@ -30,55 +80,231 @@ def mask_url(url: str) -> str:
     return re.sub(r"://([^@/]*)@", r"://***:***@", url or "")
 
 
+def fmt_tripwire(tw: dict) -> str:
+    """绊线坐标 -> 人话(而不是 {'x1': 700, ...})。"""
+    if not isinstance(tw, dict):
+        return "未配置"
+    parts = []
+    for k, label in (("x1", "左端 x"), ("y1", "左端 y"),
+                      ("x2", "右端 x"), ("y2", "右端 y")):
+        v = tw.get(k)
+        parts.append(f"{label} {v}" if v is not None else f"{label} 未设")
+    return " · ".join(parts)
+
+
+def fmt_device_count(dc: dict) -> str:
+    """板端计数 -> 人话。"""
+    if not isinstance(dc, dict) or not dc.get("ts"):
+        return "板端计数：尚未收到上报"
+    return (f"板端计数：进 {dc.get('in', 0)} / 出 {dc.get('out', 0)}"
+            f"（上报时间 {dc.get('ts')}）")
+
+
+def fmt_relay(r: dict) -> str:
+    """抬杆最近动作 -> 一行人话。"""
+    if not isinstance(r, dict) or not r.get("ts"):
+        return "还没有抬杆动作"
+    res = "成功" if r.get("ok") else "未执行"
+    reason = r.get("reason") or ""
+    tail = f"（原因：{reason}）" if reason else ""
+    return f"{r.get('ts')} · {r.get('channel_id') or '-'} · {res}{tail}"
+
+
+def fmt_input_stats(st: dict) -> str:
+    """日志尾部过滤统计 -> 人话(证明噪声被挡住了)。"""
+    if not isinstance(st, dict) or not st:
+        return ""
+    bits = []
+    for k, label in (("accepted", "已采纳"),
+                     ("suppressed_low_score", "低分丢弃"),
+                     ("suppressed_bad_plate", "非法车牌丢弃"),
+                     ("suppressed_dup_track", "同轨迹去重")):
+        v = st.get(k)
+        if v:
+            bits.append(f"{label} {v}")
+    return " · ".join(bits)
+
+
 def _card(ch: dict, cnt: dict) -> str:
     cid = ch["id"]
-    return f"""<div class="card"><h2>{cid} · {ch.get('location','')}</h2>
-<div class="row">方向:
-<select id="dir-{cid}"><option value="in"{' selected' if ch.get('direction')=='in' else ''}>进 in</option>
-<option value="out"{' selected' if ch.get('direction')=='out' else ''}>出 out</option></select></div>
-<div class="row">地点: <input id="loc-{cid}" value="{ch.get('location','')}"></div>
-<div class="row">AI检测: {'开' if ch.get('detect_enabled') else '关'} ·
-过线计数: <input type="checkbox" id="cnt-{cid}" {'checked' if ch.get('count_enabled') else ''}> ·
-抬杆联动: <input type="checkbox" id="bar-{cid}" {'checked' if ch.get('barrier_enabled') else ''}></div>
-<div class="row">今日 进 <b>{cnt.get('in',0)}</b> / 出 <b>{cnt.get('out',0)}</b></div>
-<div class="row">RTSP: <code>{mask_url(ch.get('rtsp_url',''))}</code></div>
-<div class="row">绊线: {ch.get('tripwire',{})}</div>
+    loc = ch.get("location", "")
+    tw = ch.get("tripwire", {}) or {}
+    det = "开" if ch.get("detect_enabled") else "关"
+    return f"""<div class="card">
+<h2>{esc(cid)} · {esc(loc)}</h2>
+<div class="hot">
+<div class="row"><label>方向</label>
+<select id="dir-{cid}">
+<option value="in"{' selected' if ch.get('direction') == 'in' else ''}>进（入场）</option>
+<option value="out"{' selected' if ch.get('direction') == 'out' else ''}>出（离场）</option>
+</select></div>
+<div class="row"><label>地点</label>
+<input type="text" id="loc-{cid}" value="{esc(loc)}"></div>
+<div class="row"><label>计数开关</label>
+<input type="checkbox" id="cnt-{cid}"{' checked' if ch.get('count_enabled') else ''}>
+<label>抬杆开关</label>
+<input type="checkbox" id="bar-{cid}"{' checked' if ch.get('barrier_enabled') else ''}></div>
+</div>
+<div class="draft">
+<div class="row"><label>AI 检测</label>
+<input type="checkbox" id="det-{cid}"{' checked' if ch.get('detect_enabled') else ''}>
+<span class="tagnote">重启生效</span></div>
+<div class="row"><label>RTSP 地址</label>
+<input type="text" id="rtsp-{cid}" value="{esc(mask_url(ch.get('rtsp_url', '')))}"></div>
+<div class="row"><label>绊线坐标</label>
+<input type="number" id="twx1-{cid}" min="0" max="16384" value="{esc(tw.get('x1', 0))}">
+<input type="number" id="twy1-{cid}" min="0" max="16384" value="{esc(tw.get('y1', 0))}">
+<input type="number" id="twx2-{cid}" min="0" max="16384" value="{esc(tw.get('x2', 0))}">
+<input type="number" id="twy2-{cid}" min="0" max="16384" value="{esc(tw.get('y2', 0))}"></div>
+<div class="row"><span class="hint">坐标顺序：左端 x, 左端 y, 右端 x, 右端 y</span></div>
+</div>
+<div class="row"><label>今日计数</label>进 <b>{cnt.get('in', 0)}</b> / 出 <b>{cnt.get('out', 0)}</b></div>
+<div class="row"><button class="ghost" onclick="snap('{cid}')">刷新实景抓拍</button>
+<span class="hint" id="snaphint-{cid}"></span></div>
+<img class="snap" id="snap-{cid}" alt="{esc(cid)} 实景抓拍" style="display:none">
+<div class="row">
 <button onclick="save('{cid}')">保存</button>
-<button class="warn" onclick="sim('{cid}')">模拟过线</button></div>"""
+<button class="ghost" onclick="apply('{cid}')">应用并重启</button>
+<button class="warn" onclick="sim('{cid}')">模拟过线</button></div>
+<div class="msg" id="msg-{cid}"></div>
+</div>"""
 
 
 def render_page(st: dict) -> bytes:
     """把状态字典渲染成 4 路配置视图。"""
     cards = [_card(ch, st.get("counts", {}).get(ch["id"], {}))
              for ch in st.get("channels", [])]
-    tot = st.get("totals", {})
-    led = "<br>".join(st.get("last_led", []))
+    tot = st.get("totals", {}) or {}
+    led_lines = st.get("last_led", []) or []
+    led = "<br>".join(esc(x) for x in led_lines) or "（还没有下发过）"
+    relay = fmt_relay(st.get("last_relay", {}) or {})
+    dev = fmt_device_count(st.get("device_count", {}) or {})
+    stats = fmt_input_stats(st.get("input_stats", {}) or {})
     return (HTML_HEAD +
-            f"<h1>门禁业务中枢 · 4 路配置</h1><div class='row'>日期 {st.get('date','')} · "
-            f"总计 进 {tot.get('in',0)} 出 {tot.get('out',0)} · "
-            f"板端计数 {st.get('device_count',{})}</div>"
+            f"<h1>门禁业务中枢 · 4 路配置</h1>"
+            f"<div class='bar'>"
+            f"<div>统计日期 <b>{esc(st.get('date', ''))}</b> · "
+            f"中枢今日计数 进 <b>{esc(tot.get('in', 0))}</b> / "
+            f"出 <b>{esc(tot.get('out', 0))}</b></div>"
+            f"<div>{esc(dev)}</div>"
+            + (f"<div>日志尾部过滤：{esc(stats)}</div>" if stats else "") +
+            f"<div class='hint'>计数口径：只有板端判定的过线事件、或车牌格式合法且置信度达标的事件才计数。</div>"
+            f"</div>"
             "<div class='cards'>" + "".join(cards) + "</div>"
-            "<p><button class='warn' onclick=\"reset()\">手动清零(需填备注)</button> "
-            "<input id='rsn' placeholder='清零备注' size='40'></p>"
+            "<p><button class='warn' onclick=\"reset()\">手动清零（需填备注）</button> "
+            "<input id='rsn' placeholder='清零备注（会写进审计）' size='40'></p>"
             f"<h3>LED 最近下发</h3><pre>{led}</pre>"
-            f"<h3>抬杆最近动作</h3><pre>{st.get('last_relay',{})}</pre>"
-            "<h3>最近通行事件</h3><pre id='ev'></pre>"
+            f"<h3>抬杆最近动作</h3><pre>{esc(relay)}</pre>"
+            "<h3>最近通行事件</h3>"
+            "<div id='evwrap'><table><thead><tr>"
+            "<th>时间</th><th>通道</th><th>地点</th><th>方向</th><th>车牌</th>"
+            "<th>计入计数</th><th>抬杆</th><th>说明</th></tr></thead>"
+            "<tbody id='evbody'><tr><td colspan='8'>读取中…</td></tr></tbody>"
+            "</table></div>"
             """<script>
-async function j(u,o){const r=await fetch(u,o);return r.json()}
-async function save(id){const b={location:document.getElementById('loc-'+id).value,
- direction:document.getElementById('dir-'+id).value,
- count_enabled:document.getElementById('cnt-'+id).checked,
- barrier_enabled:document.getElementById('bar-'+id).checked};
- await j('/api/channels/'+id,{method:'POST',headers:{'Content-Type':'application/json'},
- body:JSON.stringify(b)});location.reload()}
-async function sim(id){await j('/api/simulate/pass',{method:'POST',
- headers:{'Content-Type':'application/json'},
- body:JSON.stringify({channel_id:id,track_id:'sim-'+(Date.now()%100000),plate:'A339058'})});
- location.reload()}
-async function reset(){const rsn=document.getElementById('rsn').value;
- await j('/api/count/reset',{method:'POST',headers:{'Content-Type':'application/json'},
- body:JSON.stringify({reason:rsn})});location.reload()}
-async function evs(){document.getElementById('ev').textContent=
- JSON.stringify(await j('/api/events'),null,1)}
+// ★ API 基址按【当前页面路径】现算 —— 独立跑中枢与经控制台反代都要能用。
+//   独立: http://127.0.0.1:18080/      -> /api
+//   反代: http://<ip>:8080/hub         -> /hub/api
+//   (这就是"最近通行事件"一直 404 的根因: 原来写死了 '/api/...')
+const _P = location.pathname.replace(/\\/+$/,'');
+const BASE = (_P === '' || _P.endsWith('.html')) ? '/api' : _P + '/api';
+
+function say(id, txt, cls){const e=document.getElementById('msg-'+id);
+  if(e){e.textContent=txt; e.className='msg '+(cls||'');}}
+
+async function j(u,o){const r=await fetch(u,o);
+  let d=null; try{d=await r.json();}catch(e){d=null;}
+  if(!r.ok){throw new Error((d&&(d.reason||d.error))||('HTTP '+r.status));}
+  return d;}
+
+function num(id){const e=document.getElementById(id);
+  const v=parseInt(e.value,10); return isNaN(v)?0:v;}
+
+async function save(id){
+  try{
+    // ---- 热生效字段: 地点 / 方向 / 计数开关 / 抬杆开关 ----
+    await j(BASE+'/channels/'+id,{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({location:document.getElementById('loc-'+id).value,
+        direction:document.getElementById('dir-'+id).value,
+        count_enabled:document.getElementById('cnt-'+id).checked,
+        barrier_enabled:document.getElementById('bar-'+id).checked})});
+    // ---- 需重启字段: AI 检测 / RTSP 地址 / 绊线坐标 ----
+    const rtspEl=document.getElementById('rtsp-'+id);
+    let rtsp=rtspEl.value.trim();
+    const masked = rtsp.indexOf('***')>=0;
+    const d=await j(BASE+'/channels/'+id+'/draft',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({detect_enabled:document.getElementById('det-'+id).checked,
+        rtsp_url:masked?'':rtsp,
+        tripwire:{x1:num('twx1-'+id),y1:num('twy1-'+id),
+                  x2:num('twx2-'+id),y2:num('twy2-'+id)}})});
+    say(id,'已保存（地点/方向/开关已即时生效）；'+(d.message||'草稿已保存'),'ok');
+  }catch(e){say(id,'保存失败：'+e.message,'err');}
+}
+
+async function apply(id){
+  if(!confirm('将把草稿配置渲染成 gate.env.local 并重启 rk-gate。\\n继续？'))return;
+  try{
+    const d=await j(BASE+'/config/apply',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({channel_id:id,confirm:true})});
+    say(id,d.message||'已应用','ok');
+  }catch(e){say(id,'应用失败：'+e.message,'err');}
+}
+
+async function sim(id){
+  try{
+    await j(BASE+'/simulate/pass',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({channel_id:id,track_id:'sim-'+(Date.now()%100000),
+        plate:'A339058'})});
+    say(id,'已模拟一次过线','ok');
+  }catch(e){say(id,'模拟失败：'+e.message,'err');}
+}
+
+async function reset(){
+  const rsn=document.getElementById('rsn').value;
+  try{
+    await j(BASE+'/count/reset',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({reason:rsn})});
+    location.reload();
+  }catch(e){alert('清零失败：'+e.message);}
+}
+
+// ★ 按需抓拍: 只在点按钮时抓 1 帧 JPEG, 不常驻拉流(NPU/CPU 增幅≈0)
+function snap(id){
+  const img=document.getElementById('snap-'+id);
+  const hint=document.getElementById('snaphint-'+id);
+  if(hint)hint.textContent='抓拍中…';
+  const img2=new Image();
+  img2.onload=function(){img.src=img2.src;img.style.display='block';
+    if(hint)hint.textContent='已更新 '+new Date().toLocaleTimeString();};
+  img2.onerror=function(){if(hint)hint.textContent='抓拍失败（相机/中继不可达）';};
+  img2.src=BASE+'/snapshot.jpg?ch='+id+'&t='+Date.now();
+}
+
+async function evs(){
+  const tb=document.getElementById('evbody');
+  try{
+    const d=await j(BASE+'/records');
+    const rows=d.records||[];
+    if(!rows.length){tb.innerHTML='<tr><td colspan="8">暂无通行记录</td></tr>';return;}
+    tb.innerHTML=rows.map(function(r){
+      const dir=r.direction==='out'?'出':'进';
+      return '<tr><td>'+esc(r.ts)+'</td><td>'+esc(r.channel_id)+'</td>'+
+        '<td>'+esc(r.location||'-')+'</td><td>'+dir+'</td>'+
+        '<td>'+esc(r.plate||'未识别')+'</td>'+
+        '<td>'+(r.counted?'是':'否')+'</td>'+
+        '<td>'+(r.relay_ok?'已抬杆':'未抬杆')+'</td>'+
+        '<td>'+esc(r.reason||'-')+'</td></tr>';
+    }).join('');
+  }catch(e){
+    tb.innerHTML='<tr><td colspan="8">读取失败：'+esc(e.message)+'</td></tr>';
+  }
+}
+function esc(s){const d=document.createElement('div');
+  d.textContent=(s===null||s===undefined)?'':String(s);return d.innerHTML;}
 evs();
 </script></body></html>""").encode()

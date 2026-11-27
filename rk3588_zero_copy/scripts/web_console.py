@@ -487,6 +487,8 @@ class RtspSource:
       · connecting  : 正在打开流
       · streaming   : 正在出画面(帧在更新)
       · reconnecting: 流断了/假死了, 正在重连(退避中)
+      · unreachable : TCP 探不通(2026-11-27 加)—— 不去反复重连, 安静等着
+                      用户改地址; 免得终端被重连日志刷爆
       · failed      : 地址不合法之类, 重试也没用
     """
 
@@ -601,11 +603,29 @@ class RtspSource:
 
     def _run(self) -> None:
         backoff_i = 0
+        last_err = ""
+        last_err_ts = 0.0
         while not self._stop.is_set():
             url = self.get_url()
             if not url:
                 self._set_state("idle")
                 self._changed.wait(0.5)
+                self._changed.clear()
+                continue
+            # ★★ 2026-11-27: 连不上就别去反复敲 OpenCV 的门。
+            #   现场那条链路早就不是 8554 了(那是 MP4 回放时代的地址),
+            #   而 DEFAULT_RTSP 还指着它 —— 于是控制台一启动就在后台线程里
+            #   死循环重连, 终端一直刷 "[web] 视频源 ... 断开"。
+            #   改成: 先做一次【TCP 探测】(复用 probe_rtsp), 连不上就
+            #   进入 unreachable 状态并安静地等 —— 等用户改地址, 或等 15 秒
+            #   再探一次。既不刷屏, 也不影响页面其它功能。
+            probe = probe_rtsp(url, timeout=PROBE_TIMEOUT)
+            if not probe.get("tcp_ok"):
+                detail = probe.get("detail") or probe.get("error") or "连不上"
+                self._set_state("unreachable",
+                                f"{probe.get('host')}:{probe.get('port')} "
+                                f"不可达({detail})")
+                self._changed.wait(15)
                 self._changed.clear()
                 continue
             pull = None
@@ -664,7 +684,13 @@ class RtspSource:
                 # 连上过又断了 -> 快速重试; 一直没连上 -> 慢速, 别刷爆日志
                 seq = RECONNECT_BACKOFF if was_connected else RECONNECT_BACKOFF_COLD
                 wait = seq[min(backoff_i, len(seq) - 1)]
-                print(f"[web] 视频源 {url} 断开: {msg}; {wait:.0f} 秒后重连", flush=True)
+                # ★ 同一句错误不要反复刷屏: 只有【错误内容变了】或【隔了 60 秒】
+                #   才打一行(2026-11-27 加 —— 现场终端被刷爆过)。
+                now = time.time()
+                if msg != last_err or (now - last_err_ts) >= 60:
+                    print(f"[web] 视频源 {url} 断开: {msg}; {wait:.0f} 秒后重连",
+                          flush=True)
+                    last_err, last_err_ts = msg, now
                 backoff_i += 1
                 self._changed.wait(wait)
                 self._changed.clear()
@@ -1271,6 +1297,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _query(self) -> str:
+        """原始请求里的查询串(含前导 '?'), 没有就空串。"""
+        if "?" not in self.path:
+            return ""
+        return "?" + self.path.split("?", 1)[1]
+
     def _send(self, code: int, body, ctype="application/json; charset=utf-8"):
         if isinstance(body, str):
             body = body.encode("utf-8")
@@ -1326,7 +1358,10 @@ class Handler(BaseHTTPRequestHandler):
             self._proxy_hub("GET", "/")
             return
         elif path.startswith("/hub/api/"):
-            self._proxy_hub("GET", path[len("/hub"):])
+            # ★ 查询串要【一起转发】: 之前只转了路径部分, 于是
+            #   /hub/api/snapshot.jpg?ch=ch1 的 ?ch=ch1 在反代这一层就被丢了,
+            #   中枢收到的是没有通道号的请求 -> "未知通道"。
+            self._proxy_hub("GET", path[len("/hub"):] + self._query())
             return
         elif path == "/api/state":
             with LOCK:
@@ -2356,6 +2391,11 @@ function renderRtsp(rs){
     ovSub = rs.url || "";          // 详细原因在下面那行"已重连 N 次"里, 这里只放地址
   }else if(rs.state === "failed"){
     txt = "不可达"; cls = "bad"; ovTxt = "视频源不可达"; ovSub = rs.url || "";
+  }else if(rs.state === "unreachable"){
+    // ★ 2026-11-27 新增: TCP 探不通 -> 不去反复重连, 安静等着。
+    //   页面上要说清楚"是没连上, 不是坏了", 别让人以为程序挂了。
+    txt = "地址不可达"; cls = "bad"; ovTxt = "视频源地址不可达（已停止自动重连）";
+    ovSub = rs.last_error || rs.url || "";
   }
   st.textContent = txt;
   st.className = "srcstate " + cls;
@@ -2366,7 +2406,8 @@ function renderRtsp(rs){
     ov.classList.add("hide");
   }else{
     ov.classList.remove("hide");
-    ov.classList.toggle("bad", rs.state === "reconnecting" || rs.state === "failed");
+    ov.classList.toggle("bad", rs.state === "reconnecting" || rs.state === "failed"
+      || rs.state === "unreachable");
     ov.innerHTML = "<span>" + ovTxt + "</span>" +
         (ovSub ? ("<small>" + ovSub + "</small>") : "");
   }
@@ -2713,6 +2754,9 @@ def main() -> int:
     ap.add_argument("--bind", default="0.0.0.0", help="网页监听地址")
     ap.add_argument("--rtsp", default="", help="视频源 RTSP 地址(不给就用上次保存的/默认的)")
     ap.add_argument("--rtsp-config", default="", help="视频源地址的保存文件(默认 logs/console_stack/rtsp.json)")
+    ap.add_argument("--no-video", action="store_true",
+                    help="完全不拉视频(只做监控/配置面板)。生产上默认就靠自动探测, "
+                         "这个开关是给'连都不该去连'的场景用的")
     args = ap.parse_args()
 
     global RTSP_CONFIG_FILE
@@ -2769,12 +2813,25 @@ def main() -> int:
 
     # ---- 视频源: 命令行 > 上次保存的 > 默认地址 ----
     rtsp_url = args.rtsp.strip() or load_rtsp_config(RTSP_CONFIG_FILE) or DEFAULT_RTSP
-    SOURCE.start()
-    SOURCE.set_url(rtsp_url)
-    if not args.rtsp and not load_rtsp_config(RTSP_CONFIG_FILE):
-        save_rtsp_config(RTSP_CONFIG_FILE, rtsp_url)
-    print(f"[web] 视频源: {rtsp_url}  (OpenCV 预览: {'有' if HAVE_CV2 else '无(只能测连通性)'})",
-          flush=True)
+    if args.no_video:
+        # ★ 明确不要视频: 连都不去连, 更不会有后台线程刷屏。
+        SOURCE.set_url("")
+        print("[web] --no-video: 已关闭视频拉流(控制台只做监控/配置)", flush=True)
+    else:
+        SOURCE.start()
+        SOURCE.set_url(rtsp_url)
+        if not args.rtsp and not load_rtsp_config(RTSP_CONFIG_FILE):
+            save_rtsp_config(RTSP_CONFIG_FILE, rtsp_url)
+        # ★ 启动时先探一次: 探不通就【不启动拉流线程】(线程内部也会再探,
+        #   但这里先告诉人一声, 免得以为"页面坏了")。
+        probe = probe_rtsp(rtsp_url, timeout=PROBE_TIMEOUT)
+        if probe.get("tcp_ok"):
+            print(f"[web] 视频源: {rtsp_url}  (OpenCV 预览: "
+                  f"{'有' if HAVE_CV2 else '无(只能测连通性)'})", flush=True)
+        else:
+            print(f"[web] 视频源: {rtsp_url} —— {probe.get('host')}:"
+                  f"{probe.get('port')} 不可达({probe.get('detail') or probe.get('error')})。"
+                  f"不拉流, 不刷屏; 页面上改地址即可自动恢复。", flush=True)
 
     client = MqttClient(args.host, args.port, f"{args.sn}-web")
     Handler.client = client

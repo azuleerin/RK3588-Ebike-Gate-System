@@ -80,10 +80,12 @@ class AuditDB:
             self.conn.commit()
 
     def recent(self, n: int = 50) -> list:
+        """最近的通行事件(倒序)。★ location 一起取出来 ——
+        页面要显示"地点"这一列, 不然前端只能自己拿通道号去猜。"""
         with self.lock:
             cur = self.conn.execute(
-                "SELECT ts,channel_id,direction,plate,counted,relay_ok,reason "
-                "FROM pass_events ORDER BY id DESC LIMIT ?", (n,))
+                "SELECT ts,channel_id,direction,plate,counted,relay_ok,reason,"
+                "location FROM pass_events ORDER BY id DESC LIMIT ?", (n,))
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r)) for r in cur.fetchall()]
 

@@ -29,9 +29,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -39,23 +41,24 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.join(_HERE, "drivers"))
 
-from drivers.led_driver import LedDriver, build_display, complete_plate  # noqa: E402
+from drivers.led_driver import (LedDriver, PLATE_UNKNOWN, build_display,  # noqa: E402
+                                complete_plate)
 from drivers.relay_driver import RelayDriver  # noqa: E402
 from hub_audit import AuditDB  # noqa: E402
+from hub_config import DraftConfig  # noqa: E402
+from hub_counter import Counter, today  # noqa: E402
 from hub_inputs import LogTailWatcher, MqttWatcher  # noqa: E402
 from hub_view import render_page  # noqa: E402
 
 DEFAULT_DATA_DIR = "/home/seeed/rk-gate-hub"
 DEFAULT_PORT = 18080
+# rk_gate 的外挂配置文件(仓库外)。★ --dry-run 模式下【绝不】写它。
+DEFAULT_ENV_OUT = "/home/seeed/.config/rk-gate/gate.env.local"
 HOT_FIELDS = ("location", "direction", "count_enabled", "barrier_enabled")
 
 
 def now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def today() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
 
 
 # ===========================================================================
@@ -130,99 +133,39 @@ class RuntimeConfig:
 
 
 # ===========================================================================
-# 计数(原子持久化)
-# ===========================================================================
-class Counter:
-    """今日进出计数。持久化: count_state.json.tmp -> os.replace -> count_state.json。
-
-    ★ 为什么用 tmp + os.replace: os.replace 在同一文件系统内是【原子】的,
-      崩溃/断电时要么是旧文件要么是新文件, 不会出现"写了一半的 JSON"。
-    """
-
-    def __init__(self, path: str):
-        self.path = path
-        self.lock = threading.RLock()
-        self.date = today()
-        self.counts = {f"ch{i}": {"in": 0, "out": 0} for i in (1, 2, 3, 4)}
-        # ★ 首次 load 的结果要留着给调用方: 跨天时 load() 会把计数归零并返回
-        #   "rolled", 而【再调一次】就只会返回 "loaded" —— 那样"跨天启动"的
-        #   reset_audit 条目就永远写不进去了(自查时发现的真 bug)。
-        self.loaded_state = self.load()
-
-    def load(self) -> str:
-        """读回计数。返回 "loaded" / "fresh" / "rolled"(跨天已归零)。"""
-        with self.lock:
-            raw = {}
-            if os.path.exists(self.path):
-                try:
-                    with open(self.path, "r", encoding="utf-8") as f:
-                        raw = json.load(f)
-                except (OSError, ValueError):
-                    raw = {}
-            self.date = raw.get("date") or today()
-            for cid in self.counts:
-                c = raw.get("counts", {}).get(cid, {})
-                self.counts[cid] = {"in": int(c.get("in", 0)), "out": int(c.get("out", 0))}
-            if self.date != today():
-                self.date = today()
-                self.counts = {f"ch{i}": {"in": 0, "out": 0} for i in (1, 2, 3, 4)}
-                self.save()
-                return "rolled"
-            return "loaded" if raw else "fresh"
-
-    def save(self) -> None:
-        with self.lock:
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"date": self.date, "counts": self.counts}, f,
-                          ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())          # ★ 真落盘, 不只交给页缓存
-            os.replace(tmp, self.path)
-
-    def inc(self, cid: str, direction: str) -> int:
-        """方向只认 in/out。
-
-        ★ 为什么要卡: direction 可能来自【外部输入】(/api/simulate/pass 的 body)。
-          放任未知值会往计数里写一个垃圾键, totals() 又看不到它 —— 计数就"丢了"。
-        """
-        if direction not in ("in", "out"):
-            raise ValueError(f"未知方向: {direction!r}(只允许 in/out)")
-        with self.lock:
-            c = self.counts.setdefault(cid, {"in": 0, "out": 0})
-            c[direction] = c.get(direction, 0) + 1
-            self.save()
-            return c[direction]
-
-    def reset(self) -> None:
-        with self.lock:
-            self.date = today()
-            self.counts = {f"ch{i}": {"in": 0, "out": 0} for i in (1, 2, 3, 4)}
-            self.save()
-
-    def snapshot(self) -> dict:
-        with self.lock:
-            return {"date": self.date, "counts": json.loads(json.dumps(self.counts))}
-
-    def totals(self) -> dict:
-        with self.lock:
-            return {"in": sum(c["in"] for c in self.counts.values()),
-                    "out": sum(c["out"] for c in self.counts.values())}
-
-
-# ===========================================================================
 class Hub:
     def __init__(self, cfg: RuntimeConfig, counter: Counter, db: AuditDB,
-                 led: LedDriver, relay: RelayDriver):
+                 led: LedDriver, relay: RelayDriver, draft=None):
         self.cfg = cfg
         self.counter = counter
         self.db = db
         self.led = led
         self.relay = relay
+        self.draft = draft if draft is not None else DraftConfig(
+            cfg.base, os.path.join(os.path.dirname(cfg.state_path),
+                                   "channels.draft.json"))
+        self.env_out = DEFAULT_ENV_OUT
+        self.dry_run = False
         self.lock = threading.RLock()
         self.last_led = ["", "", "", ""]
         self.last_relay = {"ts": "", "channel_id": "", "ok": False, "reason": ""}
         self.device_count = {"in": 0, "out": 0, "ts": ""}
+        # 日志尾部的过滤统计(证明噪声被挡住了): 由 LogTailWatcher 写
+        self.input_stats = {}
+
+    def channels(self) -> list:
+        """4 路配置(热生效字段 + 草稿字段 合并)。给页面用。"""
+        hot = {c["id"]: c for c in self.cfg.channels()}
+        if self.draft is not None:
+            for c in self.draft.channels():
+                h = hot.get(c["id"])
+                if not h:
+                    continue
+                for k in ("rtsp_url", "detect_enabled", "tripwire"):
+                    if k in c:
+                        h[k] = c[k]
+                h["draft"] = bool(c.get("_draft"))
+        return [hot[k] for k in sorted(hot)]
 
     def handle_event(self, ev: dict) -> dict:
         """处理一个过线事件: 计数 -> LED 上屏 -> 抬杆联锁 -> 审计。"""
@@ -240,6 +183,7 @@ class Hub:
             count_dir = "in"
         track_id = ev.get("track_id", "")
         prefix = self.cfg.device().get("default_plate_prefix", "苏N")
+        # ★ 严格车牌: 合法才补前缀, 不合法就是"未识别"(绝不上屏 "苏N。")
         plate = complete_plate(ev.get("plate", ""), prefix)
         counted = False
         reason = ""
@@ -264,7 +208,7 @@ class Hub:
                                "ok": r["ok"], "reason": r["reason"]}
         rec = {"ts": now_iso(), "channel_id": cid, "track_id": track_id,
                "direction": count_dir, "event_direction": ev_direction,
-               "plate": plate,
+               "plate": plate or PLATE_UNKNOWN,
                "location": ch.get("location", ""), "counted": counted,
                "relay_ok": r["ok"], "reason": r["reason"] or reason}
         self.db.add_pass(rec)
@@ -301,7 +245,9 @@ class Hub:
                 "last_led": list(self.last_led),
                 "last_relay": dict(self.last_relay),
                 "relay_stats": self.relay.stats(),
-                "channels": self.cfg.channels(),
+                "channels": self.channels(),
+                "input_stats": dict(self.input_stats),
+                "draft_pending": (self.draft.pending() if self.draft else []),
                 "device": self.cfg.device()}
 
 
@@ -337,27 +283,86 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):  # noqa: N802
-        if self.path in ("/", "/index.html"):
+        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        if path in ("/", "/index.html"):
             return self._send(200, render_page(self.hub.status()), "text/html")
-        if self.path == "/api/status":
+        if path == "/api/status":
             return self._json(200, self.hub.status())
-        if self.path == "/api/channels":
-            return self._json(200, {"channels": self.hub.cfg.channels()})
-        if self.path == "/api/events":
-            return self._json(200, {"events": self.hub.db.recent(50)})
+        if path == "/api/channels":
+            return self._json(200, {"channels": self.hub.channels()})
+        if path in ("/api/records", "/api/events"):
+            # ★ /api/records 是正名; /api/events 留作旧名兼容。
+            #   页面之前请求的是 "/api/events"(绝对路径) -> 经控制台反代后
+            #   打到控制台自己身上 -> 404 {"error": "not found"}。
+            #   现在页面按 location.pathname 现算基址, 且这里两个名字都给。
+            return self._json(200, {"records": self.hub.db.recent(50)})
+        if path == "/api/snapshot.jpg":
+            return self._snapshot()
         return self._json(404, {"error": "not found"})
 
+    def _snapshot(self):
+        """按需抓 1 帧实景 JPEG(只抓一帧, 不常驻拉流)。
+
+        ★ 走【子进程】而不是在进程里 import cv2 —— 中枢是纯标准库的,
+          解码器留给 scripts/snap_rtsp_frame.py。
+        ★ 地址走 stdin 传, 不进命令行 —— RTSP 地址里可能带账号密码,
+          进命令行会被 ps 看到。
+        """
+        qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+        cid = ""
+        for kv in qs.split("&"):
+            if kv.startswith("ch="):
+                cid = urllib.parse.unquote(kv[3:])
+        ch = None
+        for c in self.hub.channels():
+            if c["id"] == cid:
+                ch = c
+                break
+        if not ch:
+            return self._json(404, {"error": f"未知通道 {cid}"})
+        url = ch.get("rtsp_url", "")
+        if not url:
+            return self._json(404, {"error": "该通道没有配置 RTSP 地址"})
+        try:
+            p = subprocess.run(
+                [sys.executable, os.path.join(_HERE, "snap_rtsp_frame.py"),
+                 "--url", "-"], input=url.encode(), capture_output=True,
+                timeout=20)
+            jpeg = p.stdout
+        except subprocess.TimeoutExpired:
+            return self._json(504, {"error": "抓拍超时(相机/中继不可达)"})
+        except OSError as e:
+            return self._json(500, {"error": f"抓拍失败: {e}"})
+        if p.returncode != 0 or not jpeg:
+            err = (p.stderr or b"").decode("utf-8", "replace").strip()
+            return self._json(502, {"error": f"抓拍失败: {err or '无画面'}"})
+        return self._send(200, jpeg, "image/jpeg")
+
     def do_POST(self):  # noqa: N802
-        if self.path.startswith("/api/channels/"):
-            cid = self.path.rsplit("/", 1)[-1]
+        path = self.path.split("?", 1)[0]
+        if path.endswith("/draft") and path.startswith("/api/channels/"):
+            cid = path[len("/api/channels/"):-len("/draft")]
+            ok, msg = self.hub.draft.update(cid, self._body())
+            return self._json(200 if ok else 400,
+                              {"ok": ok, "reason": msg, "message": msg})
+        if path.startswith("/api/channels/"):
+            cid = path.rsplit("/", 1)[-1]
             ok, msg = self.hub.cfg.update(cid, self._body())
             return self._json(200 if ok else 400, {"ok": ok, "reason": msg})
-        if self.path == "/api/simulate/pass":
+        if path == "/api/config/apply":
+            b = self._body()
+            if not b.get("confirm"):
+                return self._json(400, {"ok": False,
+                                        "reason": "需要 confirm=true 才允许写生产配置"})
+            ok, msg = self.hub.draft.apply(self.hub.env_out, self.hub.dry_run)
+            return self._json(200 if ok else 400,
+                              {"ok": ok, "reason": msg, "message": msg})
+        if path == "/api/simulate/pass":
             ev = self._body()
             if not ev.get("channel_id"):
                 return self._json(400, {"ok": False, "reason": "缺 channel_id"})
             return self._json(200, self.hub.handle_event(ev))
-        if self.path == "/api/count/reset":
+        if path == "/api/count/reset":
             b = self._body()
             r = self.hub.reset_counts(b.get("reason", ""), b.get("operator", "web"))
             return self._json(200 if r["ok"] else 400, r)
@@ -386,6 +391,8 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true",
                     help="外设只打日志不发字节")
     ap.add_argument("--no-log-tail", action="store_true", help="不消费日志尾部")
+    ap.add_argument("--env-out", default=DEFAULT_ENV_OUT,
+                    help="apply 时写哪个 rk_gate 外挂配置(仓库外)")
     args = ap.parse_args()
 
     os.makedirs(args.data_dir, exist_ok=True)
@@ -401,13 +408,16 @@ def main() -> int:
     cfg = RuntimeConfig(base, os.path.join(args.data_dir, "runtime_state.json"))
     counter = Counter(os.path.join(args.data_dir, "count_state.json"))
     db = AuditDB(os.path.join(args.data_dir, "audit.db"))
+    draft = DraftConfig(base, os.path.join(args.data_dir, "channels.draft.json"))
     if counter.loaded_state == "rolled":
         # 跨天启动: 计数已在 Counter.load() 里归零, 这里补一条审计
         db.add_reset("startup", "跨天启动, 计数归零", "startup", 0, 0)
 
     led = LedDriver(transport="dry-run" if args.dry_run else "rs485")
     relay = RelayDriver(transport="dry-run" if args.dry_run else "rs485")
-    hub = Hub(cfg, counter, db, led, relay)
+    hub = Hub(cfg, counter, db, led, relay, draft)
+    hub.env_out = args.env_out
+    hub.dry_run = bool(args.dry_run)
     Handler.hub = hub
 
     threading.Thread(target=daily_scheduler, args=(hub,), daemon=True).start()

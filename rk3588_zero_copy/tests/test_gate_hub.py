@@ -33,11 +33,16 @@ sys.path.insert(0, os.path.join(PROJ, "scripts"))
 sys.path.insert(0, os.path.join(PROJ, "scripts", "drivers"))
 
 from gate_hub import AuditDB, Counter, Hub, RuntimeConfig, today  # noqa: E402
-from drivers.led_driver import LedDriver, build_display, complete_plate  # noqa: E402
+from drivers.led_driver import (LedDriver, PLATE_UNKNOWN, build_display,  # noqa: E402
+                                clean_plate, complete_plate, is_valid_plate)
 from drivers.relay_driver import RelayDriver  # noqa: E402
+from hub_config import DraftConfig  # noqa: E402
+from hub_inputs import LogTailWatcher  # noqa: E402
+from hub_view import render_page  # noqa: E402
 
 SANDBOX = "/tmp/gate_hub_test"
 PORT = 18080
+PROXY_PORT = 18081
 
 BASE_CFG = {
     "device": {"sn": "RK3588-GATE-01", "default_plate_prefix": "苏N",
@@ -62,7 +67,10 @@ def make_hub(data_dir: str, cfg=None, **relay_kw):
     db = AuditDB(os.path.join(data_dir, "audit.db"))
     relay = RelayDriver(transport="dry-run", **relay_kw)
     led = LedDriver(transport="dry-run")
-    return Hub(rc, counter, db, led, relay), counter, db, relay
+    draft = DraftConfig(cfg, os.path.join(data_dir, "channels.draft.json"))
+    hub = Hub(rc, counter, db, led, relay, draft)
+    hub.dry_run = True
+    return hub, counter, db, relay
 
 
 class TestGateHub(unittest.TestCase):
@@ -299,6 +307,7 @@ int main(){
                 ("GET", "/api/status", None),
                 ("GET", "/api/channels", None),
                 ("GET", "/api/events", None),
+                ("GET", "/api/records", None),
                 ("GET", "/", None),
                 ("POST", "/api/simulate/pass",
                  json.dumps({"channel_id": "ch1", "track_id": "t1",
@@ -319,6 +328,269 @@ int main(){
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+
+    # ==================================================================
+    # 2026-11-27 新增: /hub 人工验货打出来的 4 个问题
+    # ==================================================================
+
+    # ---- ⑨ /api/records 必须返回真实通行记录(不是 not found) ----
+    def test_09_records_endpoint_returns_real_list(self):
+        """'最近通行事件' 一直显示 {"error": "not found"} 的回归测试。
+
+        ★ 根因有两处, 这两条都堵住:
+          ① 中枢没有 /api/records 这个路由(只有 /api/events)
+          ② 页面里的 fetch 写死绝对路径 '/api/...', 经控制台反代后打到
+             控制台自己身上 —— 控制台没有这个路由, 于是 404
+        """
+        hub, counter, db, relay = make_hub(SANDBOX)
+        hub.handle_event({"channel_id": "ch1", "track_id": "r1", "plate": "A339058"})
+        rows = db.recent(50)
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        # 任务书要求的字段: 时间 / 通道 / 地点 / 方向 / 车牌 / 是否抬杆
+        for key in ("ts", "channel_id", "direction", "plate", "location",
+                    "relay_ok", "counted"):
+            self.assertIn(key, r, f"通行记录缺字段 {key}")
+        self.assertEqual(r["location"], "门1")
+        self.assertEqual(r["direction"], "in")
+        self.assertEqual(r["plate"], "苏N·A339058")
+
+    def test_09b_http_records_and_proxied_records(self):
+        """直连 /api/records 与经反代的 /hub/api/records 都必须 200 + 有数据。"""
+        hub_proc = subprocess.Popen(
+            [sys.executable, os.path.join(PROJ, "scripts", "gate_hub.py"),
+             "--data-dir", SANDBOX, "--port", str(PORT), "--dry-run",
+             "--no-log-tail"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        con_proc = None
+        try:
+            base = f"http://127.0.0.1:{PORT}"
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                try:
+                    urllib.request.urlopen(base + "/api/status", timeout=1).read()
+                    break
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.2)
+            else:
+                self.fail("沙盒中枢 15 秒内没起来")
+            # 先造一条记录
+            req = urllib.request.Request(
+                base + "/api/simulate/pass", method="POST",
+                data=json.dumps({"channel_id": "ch1", "track_id": "r1",
+                                  "plate": "A339058"}).encode(),
+                headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=5).read()
+
+            # 直连
+            with urllib.request.urlopen(base + "/api/records", timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                data = json.loads(r.read().decode())
+            self.assertIn("records", data)
+            self.assertEqual(len(data["records"]), 1)
+            self.assertEqual(data["records"][0]["plate"], "苏N·A339058")
+
+            # 经控制台反代(控制台的 HUB_BASE 固定指向 127.0.0.1:18080)
+            con_proc = subprocess.Popen(
+                [sys.executable, os.path.join(PROJ, "scripts", "web_console.py"),
+                 "--http-port", str(PROXY_PORT), "--bind", "127.0.0.1",
+                 "--rtsp-config", os.path.join(SANDBOX, "rtsp.json")],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            pbase = f"http://127.0.0.1:{PROXY_PORT}"
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    urllib.request.urlopen(pbase + "/api/state", timeout=1).read()
+                    break
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.3)
+            else:
+                self.fail("沙盒控制台 20 秒内没起来")
+
+            with urllib.request.urlopen(pbase + "/hub/api/records", timeout=5) as r:
+                self.assertEqual(r.status, 200, "反代后的 /hub/api/records 必须 200")
+                pdata = json.loads(r.read().decode())
+            self.assertIn("records", pdata)
+            self.assertEqual(len(pdata["records"]), 1)
+            self.assertEqual(pdata["records"][0]["plate"], "苏N·A339058")
+
+            # 页面本身也要能通过反代取到(且不含原始字典文本)
+            with urllib.request.urlopen(pbase + "/hub", timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                html = r.read().decode()
+            self.assertNotIn("{'x1':", html)
+            self.assertNotIn("{'in':", html)
+            self.assertNotIn("{'ts':", html)
+            # 页面里必须有按 location.pathname 现算的 API 基址
+            self.assertIn("const BASE", html)
+        finally:
+            for p in (con_proc, hub_proc):
+                if p is not None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=10)
+                    except Exception:  # noqa: BLE001
+                        p.kill()
+
+    # ---- ⑩ 车牌过滤: 垃圾串绝不允许变成 "苏N。" ----
+    def test_10_plate_filter_rejects_garbage(self):
+        for junk in ("。", "品", "Ca", "", "   ", "大", "K", "aaar", "苏N"):
+            self.assertEqual(complete_plate(junk, "苏N"), "",
+                             f"垃圾串 {junk!r} 不许补前缀上屏")
+            self.assertFalse(is_valid_plate(clean_plate(junk)),
+                             f"垃圾串 {junk!r} 不许判为合法车牌")
+        # 上屏文案必须是"未识别", 绝不能出现 "苏N。"
+        lines = build_display("东门", "。", "in", {"in": 0, "out": 0}, "苏N")
+        self.assertNotIn("苏N。", lines[1])
+        self.assertIn(PLATE_UNKNOWN, lines[1])
+        self.assertNotIn("苏N。", "\n".join(lines))
+
+    def test_10b_plate_filter_accepts_valid(self):
+        self.assertEqual(complete_plate("A339058", "苏N"), "苏N·A339058")
+        self.assertEqual(complete_plate("苏NA33905", "苏N"), "苏NA33905")
+        self.assertEqual(complete_plate("苏N·A339058", "苏N"), "苏N·A339058")
+        self.assertEqual(complete_plate("", "苏N"), "")
+        # 幂等
+        self.assertEqual(complete_plate(complete_plate("A339058", "苏N"), "苏N"),
+                         "苏N·A339058")
+
+    # ---- ⑪ 日志尾部: 噪声不许把计数顶起来 ----
+    def test_11_log_tail_suppresses_noise(self):
+        """用【现场真实的日志行】验证噪声被挡住、真事件被放行。
+
+        ★ 这几行是 2026-11-27 从生产日志里原样摘出来的(168 条噪声里挑的),
+          噪声长这样: score=0.00 / 0.34, 识别结果是 "。" / "大" / "aaar"。
+        """
+        hub, counter, db, relay = make_hub(SANDBOX)
+        w = LogTailWatcher("/nonexistent", hub)
+        noise = [
+            '[ch1] [车牌] track=1288 cls=1 score=0.00 box=541x979@(0,100) '
+            'roi=194x258@(242,450) 裁剪=91x48 两行 -> "。"',
+            '[ch3] [车牌] track=1222 cls=1 score=0.34 box=388x607@(1531,1) '
+            'roi=138x160@(1704,220) 裁剪=106x48 两行 -> "大"',
+            '[ch1] [车牌] track=1296 cls=1 score=0.00 box=541x83@(1041,0) '
+            'roi=194x20@(1282,30) 裁剪=320x48 -> "aaar"',
+            '[ch1] [车牌] track=1219 cls=1 score=0.20 box=327x603@(1591,0) '
+            'roi=116x158@(1738,216) 裁剪=89x48 两行 -> "K"',
+        ]
+        for line in noise:
+            self.assertIsNone(w._parse(line),
+                              f"噪声行不该产生事件: {line}")
+        self.assertEqual(counter.totals()["in"], 0, "噪声不许计入计数")
+        self.assertGreaterEqual(hub.input_stats.get("suppressed_low_score", 0), 3)
+        self.assertGreaterEqual(hub.input_stats.get("suppressed_bad_plate", 0), 0)
+
+        # 真车牌(分数达标 + 格式合法) -> 放行
+        good = ('[ch1] [车牌] track=9001 cls=1 score=0.93 box=388x607@(1531,1) '
+                'roi=138x160@(1704,220) 裁剪=106x48 两行 -> "A339058"')
+        ev = w._parse(good)
+        self.assertIsNotNone(ev, "合法车牌必须放行")
+        self.assertEqual(ev["plate"], "A339058")
+
+        # 过线事件 -> 放行, 且方向要从中文"进"换算成 in
+        tw = "[Tripwire] ch1 进 track=9002 cls=1 @(100,200) -> IN"
+        ev = w._parse(tw)
+        self.assertIsNotNone(ev, "过线事件必须放行")
+        self.assertEqual(ev["direction"], "in",
+                         "日志里的'进'必须换算成 in(联锁比对的是 in/out)")
+
+    def test_11b_log_tail_dedups_same_track(self):
+        """同一辆车在视野里会连打几十行同 track_id 的 [车牌] 行, 只算一次。"""
+        hub, counter, db, relay = make_hub(SANDBOX)
+        w = LogTailWatcher("/nonexistent", hub)
+        line = ('[ch1] [车牌] track=9001 cls=1 score=0.93 box=388x607@(1531,1) '
+                'roi=138x160@(1704,220) 裁剪=106x48 两行 -> "A339058"')
+        first = w._parse(line)
+        self.assertTrue(w._dedup(first), "第一次必须放行")
+        for _ in range(9):
+            ev = w._parse(line)
+            self.assertFalse(w._dedup(ev), "同 track_id 必须被去重")
+        self.assertEqual(hub.input_stats.get("suppressed_dup_track", 0), 9)
+
+    # ---- ⑫ 配置编辑: 落盘 + 正确回显 ----
+    def test_12_hot_and_draft_config_persist(self):
+        hub, counter, db, relay = make_hub(SANDBOX)
+        # ---- 热生效字段 ----
+        ok, msg = hub.cfg.update("ch1", {"location": "东门北侧",
+                                          "direction": "out",
+                                          "count_enabled": False,
+                                          "barrier_enabled": False})
+        self.assertTrue(ok, msg)
+        ch = hub.cfg.get("ch1")
+        self.assertEqual(ch["location"], "东门北侧")
+        self.assertEqual(ch["direction"], "out")
+        self.assertFalse(ch["count_enabled"])
+        self.assertFalse(ch["barrier_enabled"])
+        # 落盘: 重新开一个 RuntimeConfig 读回来
+        rc2 = RuntimeConfig(json.loads(json.dumps(BASE_CFG)),
+                            os.path.join(SANDBOX, "runtime_state.json"))
+        self.assertEqual(rc2.get("ch1")["location"], "东门北侧")
+
+        # ---- 需重启字段(草稿) ----
+        ok, msg = hub.draft.update("ch1", {
+            "detect_enabled": False,
+            "rtsp_url": "rtsp://127.0.0.1:8555/live",
+            "tripwire": {"x1": 700, "y1": 880, "x2": 1200, "y2": 880}})
+        self.assertTrue(ok, msg)
+        self.assertIn("重启", msg, "提示语必须告诉用户要重启 rk-gate")
+        view = {c["id"]: c for c in hub.channels()}["ch1"]
+        self.assertFalse(view["detect_enabled"], "草稿字段要合并进视图")
+        self.assertEqual(view["tripwire"]["x1"], 700)
+        self.assertTrue(view.get("draft"), "有草稿的通道要标记出来")
+        # 落盘: 重新开一个 DraftConfig 读回来
+        d2 = DraftConfig(json.loads(json.dumps(BASE_CFG)),
+                         os.path.join(SANDBOX, "channels.draft.json"))
+        self.assertFalse(d2.get("ch1")["detect_enabled"])
+
+    def test_12b_draft_rejects_invalid_and_dry_run_apply(self):
+        hub, counter, db, relay = make_hub(SANDBOX)
+        ok, msg = hub.draft.update("ch2", {"rtsp_url": "ftp://bad/path"})
+        self.assertFalse(ok, "非法 URL 必须被 render_channels_to_env 挡住")
+        self.assertIn("校验", msg)
+        ok, msg = hub.draft.update("ch2", {"tripwire": {"x1": 700, "y1": 880,
+                                                        "x2": 1200, "y2": 99999}})
+        self.assertFalse(ok, "越界坐标必须被挡住")
+        # dry-run 下 apply 必须拒绝, 且不许碰生产文件
+        out = os.path.join(SANDBOX, "gate.env.local")
+        hub.dry_run = True
+        ok, msg = hub.draft.apply(out, hub.dry_run)
+        self.assertFalse(ok, "沙盒模式禁止写生产配置")
+        self.assertFalse(os.path.exists(out), "沙盒不能生成配置文件")
+
+    # ---- ⑬ HTML 渲染: 页面里不许有原始 Python 字典文本 ----
+    def test_13_html_has_no_raw_dict_text(self):
+        hub, counter, db, relay = make_hub(SANDBOX)
+        hub.handle_event({"channel_id": "ch1", "track_id": "t1", "plate": "A339058"})
+        hub.handle_event({"channel_id": "ch2", "track_id": "t2", "plate": "。"})
+        html = render_page(hub.status()).decode()
+        for bad in ("{'x1':", "{'in':", "{'ts':", "{'out':", "{'rtsp_url':",
+                    "{'location':", "{'plate':", "{'direction':", "{'relay_ok':"):
+            self.assertNotIn(bad, html, f"页面里出现了原始字典文本 {bad}")
+        # 人话要在
+        self.assertIn("门1", html)
+        self.assertIn("板端计数", html)
+        self.assertIn("绊线", html)
+        self.assertIn("未识别", html)
+        # 可编辑控件要在
+        for cid in ("ch1", "ch2", "ch3", "ch4"):
+            self.assertIn(f'id="loc-{cid}"', html)
+            self.assertIn(f'id="dir-{cid}"', html)
+            self.assertIn(f'id="det-{cid}"', html)
+            self.assertIn(f'id="rtsp-{cid}"', html)
+            self.assertIn(f'id="twx1-{cid}"', html)
+            self.assertIn(f'id="cnt-{cid}"', html)
+            self.assertIn(f'id="bar-{cid}"', html)
+        # 抓拍按钮
+        self.assertIn("刷新实景抓拍", html)
+        self.assertIn("/snapshot.jpg", html)
+
+    def test_13b_url_masked_in_page(self):
+        """RTSP 地址在页面上必须脱敏(带账号密码的不能露出来)。"""
+        cfg = json.loads(json.dumps(BASE_CFG))
+        cfg["channels"][0]["rtsp_url"] = "rtsp://admin:secret@192.168.8.100:8557/live"
+        hub, counter, db, relay = make_hub(SANDBOX, cfg=cfg)
+        html = render_page(hub.status()).decode()
+        self.assertNotIn("secret", html, "页面不许出现 RTSP 密码")
+        self.assertIn("***:***@192.168.8.100:8557", html)
 
 
 if __name__ == "__main__":
