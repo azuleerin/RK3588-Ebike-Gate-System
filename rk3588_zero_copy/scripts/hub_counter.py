@@ -40,6 +40,12 @@ class Counter:
         #   没有它的话, 昨日的计数在 load() 里就没了 —— 归档表拿不到,
         #   审计表里"归零前是多少"也只能写死 0,0。
         self.rolled_snapshot = None
+        # ★ 一辆车当天只数一次(C4/C5):
+        #   同一辆车会先出一条 [车牌] 事件, 再出一条 [Tripwire] 事件(权威过线)。
+        #   C5 把去重键按来源拆开之后, 两条事件都会到达计数层 —— 不加这道闸
+        #   同一辆车会被数两遍, 而板端只数一遍, 中枢与板端的对账就永远对不上。
+        #   (事件两条都进 pass_events 审计, 只是计数只加一次)
+        self._counted_tracks = set()
         # ★ 首次 load 的结果要留着给调用方: 跨天时 load() 会把计数归零并返回
         #   "rolled", 而【再调一次】就只会返回 "loaded" —— 那样"跨天启动"的
         #   reset_audit 条目就永远写不进去了(自查时发现的真 bug)。
@@ -88,15 +94,27 @@ class Counter:
                 os.fsync(f.fileno())          # ★ 真落盘, 不只交给页缓存
             os.replace(tmp, self.path)
 
-    def inc(self, cid: str, direction: str) -> int:
-        """方向只认 in/out。
+    def inc(self, cid: str, direction: str, track_id: str = "") -> int:
+        """方向只认 in/out。track_id 给了就【一辆车当天只数一次】。
 
-        ★ 为什么要卡: direction 可能来自【外部输入】(/api/simulate/pass 的 body)。
+        ★ 为什么要卡方向: direction 可能来自【外部输入】(/api/simulate/pass 的 body)。
           放任未知值会往计数里写一个垃圾键, totals() 又看不到它 —— 计数就"丢了"。
+
+        ★ 为什么要带 track_id(C4/C5): 同一辆车会先出一条 [车牌] 事件,
+          再出一条 [Tripwire] 事件(权威过线)。C5 把去重键按来源拆开之后,
+          两条事件都会到达这里 —— 不加这道闸, 同一辆车会被数两遍,
+          而板端只数一遍, 中枢与板端的对账就永远对不上。
+          ★ 返回值: 正常计数返回该方向的新总数; 因"这辆车今天已计过数"
+            而被跳过时返回 0(调用方据此把 count 记成 false)。
         """
         if direction not in ("in", "out"):
             raise ValueError(f"未知方向: {direction!r}(只允许 in/out)")
         with self.lock:
+            if track_id:
+                key = (cid, str(track_id))
+                if key in self._counted_tracks:
+                    return 0
+                self._counted_tracks.add(key)
             c = self.counts.setdefault(cid, {"in": 0, "out": 0})
             c[direction] = c.get(direction, 0) + 1
             self.save()
@@ -106,6 +124,9 @@ class Counter:
         with self.lock:
             self.date = today()
             self.counts = {f"ch{i}": {"in": 0, "out": 0} for i in (1, 2, 3, 4)}
+            # ★ 人工清零后要把"今天已计过的车"也清掉 —— 否则清零之前数过的
+            #   车, 今天再过一次线就不会被计数了。
+            self._counted_tracks.clear()
             self.save()
 
     def snapshot(self) -> dict:

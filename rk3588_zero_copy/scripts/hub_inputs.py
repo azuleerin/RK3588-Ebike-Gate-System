@@ -66,6 +66,45 @@ PLATE_MIN_SCORE = float(os.environ.get("HUB_PLATE_MIN_SCORE", "0.50"))
 # ★ 同 track_id 去重窗口(秒): 同一辆车在视野里的几十行只算一次
 TRACK_DEDUP_SEC = float(os.environ.get("HUB_TRACK_DEDUP_SEC", "60"))
 
+# ===========================================================================
+# C4/C5: 事件来源 —— 决定计数规则与去重键
+# ===========================================================================
+# ★ 为什么事件要带 source:
+#   同一辆车会先后产生两种事件:
+#     · [车牌] 日志行 —— 车还在视野里就被 OCR 认出了牌(可能还没过线)
+#     · [Tripwire] 日志行 —— 车真的压过虚拟线了(权威物理过线)
+#   以前这两种事件共用一个去重键, 谁先到谁算数 —— 权威的过线事件反而
+#   可能被早几毫秒到的车牌日志顶掉。现在来源分开, 各自去重。
+SOURCE_TRIPWIRE = "tripwire"      # 权威物理过线(来自 [Tripwire] 日志行)
+SOURCE_PLATE_LOG = "plate_log"    # 来自 [车牌] 日志行
+SOURCE_SIMULATE = "simulate"      # 来自 /api/simulate/pass
+
+
+def count_gate(ch: dict, ev: dict) -> tuple:
+    """这个事件该不该计数。返回 (是否计数, 原因)。
+
+    ★ C4 统一规则(以前只在输入层挡车牌格式, 核心层只看 count_enabled,
+      于是 /api/simulate/pass 传 {"plate": "。"} 也能把计数加上):
+        ① tripwire —— 权威物理过线事件, 只要通道 count_enabled=true 就计数。
+           它附带的车牌仍要过 complete_plate() 清洗, 不合法就上屏"未识别",
+           绝不拼成 "苏N。"。
+        ② plate_log / simulate —— 调用方显式传了非空车牌时, 该车牌必须通过
+           is_valid_plate 校验; 垃圾单字/标点(如 "。")直接【拒计】,
+           原因 suppressed_invalid_plate。
+           没传车牌(纯测过线)或传了合法车牌(如 A339058)则正常放行。
+        ③ 通道 count_enabled=false 永远优先。
+    ★ 拒计不等于拒收: 事件照样进 pass_events 审计, 只是 count=false,
+      这样"为什么没计数"在审计表里查得到。
+    """
+    if not ch.get("count_enabled", True):
+        return False, "count_enabled=false"
+    source = ev.get("source") or SOURCE_SIMULATE
+    plate = str(ev.get("plate") or "").strip()
+    if source != SOURCE_TRIPWIRE and plate:
+        if not is_valid_plate(clean_plate(plate)):
+            return False, "suppressed_invalid_plate"
+    return True, ""
+
 
 class LogTailWatcher(threading.Thread):
     """日志尾部事件输入。"""
@@ -103,7 +142,7 @@ class LogTailWatcher(threading.Thread):
             with self._lock:
                 plate = self._track_plate.get((cid, track), "")
             return {"channel_id": cid, "track_id": track, "direction": direction,
-                    "plate": plate, "source": "tripwire"}
+                    "plate": plate, "source": SOURCE_TRIPWIRE}
 
         m = PLATE_RE.search(line)
         if not m:
@@ -125,12 +164,20 @@ class LogTailWatcher(threading.Thread):
         with self._lock:
             self._track_plate[(cid, track)] = raw
         return {"channel_id": cid, "track_id": track, "plate": raw,
-                "score": score, "source": "plate"}
+                "score": score, "source": SOURCE_PLATE_LOG}
 
     # ------------------------------------------------------------------
     def _dedup(self, ev: dict) -> bool:
-        """同 (通道, track_id) 在窗口内只放行一次。返回 True = 放行。"""
-        key = (ev.get("channel_id", ""), ev.get("track_id", ""))
+        """同 (来源, 通道, track_id) 在窗口内只放行一次。返回 True = 放行。
+
+        ★ C5: 键里加上 source —— 同一辆车的 [车牌] 与 [Tripwire] 事件
+          各自独立去重, 权威的 [Tripwire] 绝不会被早几毫秒到的
+          [车牌] 日志顶掉(以前两者共用 (通道, track) 一个键)。
+          代价是同一辆车可能产生两条事件 —— 计数侧由 hub_counter 的
+          "一辆车当天只数一次"兜住, 详见 Counter.inc()。
+        """
+        key = (ev.get("source", ""), ev.get("channel_id", ""),
+               ev.get("track_id", ""))
         now = time.time()
         with self._lock:
             last = self._seen_tracks.get(key)

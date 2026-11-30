@@ -47,7 +47,7 @@ from drivers.relay_driver import RelayDriver  # noqa: E402
 from hub_audit import AuditDB  # noqa: E402
 from hub_config import DraftConfig, default_error_log, normalize_operator  # noqa: E402
 from hub_counter import Counter, today  # noqa: E402
-from hub_inputs import LogTailWatcher, MqttWatcher  # noqa: E402
+from hub_inputs import LogTailWatcher, MqttWatcher, count_gate  # noqa: E402
 from hub_view import render_page  # noqa: E402
 
 DEFAULT_DATA_DIR = "/home/seeed/rk-gate-hub"
@@ -183,13 +183,11 @@ class Hub:
         prefix = self.cfg.device().get("default_plate_prefix", "苏N")
         # ★ 严格车牌: 合法才补前缀, 不合法就是"未识别"(绝不上屏 "苏N。")
         plate = complete_plate(ev.get("plate", ""), prefix)
-        counted = False
-        reason = ""
-        if ch.get("count_enabled", True):
-            self.counter.inc(cid, count_dir)
-            counted = True
-        else:
-            reason = "count_enabled=false"
+        # ★ C4: 计数闸统一到 count_gate —— 通道开关 / 车牌合法性 / 事件来源一处判
+        ok, reason = count_gate(ch, ev)
+        counted = ok and self.counter.inc(cid, count_dir, str(track_id)) > 0
+        if ok and not counted:
+            reason = "该 track 今天已计过数"
 
         lines = build_display(ch.get("location", cid), plate, count_dir,
                               self.counter.totals(), prefix)

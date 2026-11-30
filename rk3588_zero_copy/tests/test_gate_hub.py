@@ -1652,5 +1652,171 @@ class TestC3StartupRolloverArchive(unittest.TestCase):
             conn.close()
 
 
+# ===========================================================================
+# C4/C5: 计数车牌闸下沉 + 分源去重键
+# ===========================================================================
+class TestC4C5CountGateAndDedup(unittest.TestCase):
+    """C4: 计数闸下沉到核心层; C5: 去重键按来源拆开。
+
+    ★ C4 修的洞: 核心层以前只看 count_enabled, 于是
+      POST /api/simulate/pass 传 {"plate": "。"} 也能把计数加上 ——
+      输入层的车牌格式闸只挡日志来的事件, 挡不住 API 直接塞进来的。
+    ★ C5 修的洞: 去重键只有 (channel_id, track_id), 同一辆车的 [车牌] 与
+      [Tripwire] 事件互相顶掉, 权威的过线事件可能被早几毫秒到的车牌日志顶掉。
+    """
+
+    def setUp(self):
+        # ★ 计数是落盘的(count_state.json), 沙盒目录不清的话,
+        #   上一条用例数过的会累加到下一条 —— 断言"计数只加一次"就废了。
+        shutil.rmtree(SANDBOX, ignore_errors=True)
+        os.makedirs(SANDBOX, exist_ok=True)
+
+    def test_01_simulate_with_garbage_plate_is_not_counted(self):
+        """POST /api/simulate/pass 传垃圾车牌 -> 计数不许增加。"""
+        with self._hub() as base:
+            before = self._totals(base)["in"]
+
+            # ① 任务书点名的那个: "。"
+            code, body = self._post(base + "/api/simulate/pass",
+                                    {"channel_id": "ch1", "plate": "。"})
+            self.assertEqual(code, 200, f"实得 {code}: {body}")
+            rec = json.loads(body)
+            self.assertFalse(rec.get("counted"), "垃圾车牌必须拒计")
+            self.assertIn("suppressed_invalid_plate", rec.get("reason", ""))
+            self.assertEqual(self._totals(base)["in"], before,
+                             "★ 计数不许增加")
+
+            # ② 其它垃圾单字/标点也一样
+            for bad in ("品", "Ca", "K", "。", "大"):
+                code, body = self._post(base + "/api/simulate/pass",
+                                        {"channel_id": "ch1", "plate": bad,
+                                         "track_id": "g" + bad})
+                rec = json.loads(body)
+                self.assertFalse(rec.get("counted"),
+                                 f"车牌 {bad!r} 必须拒计")
+                self.assertIn("suppressed_invalid_plate", rec.get("reason", ""))
+            self.assertEqual(self._totals(base)["in"], before,
+                             "★ 全部拒计, 计数一个字都不能动")
+
+            # ③ 合法车牌 -> 照常计数
+            code, body = self._post(base + "/api/simulate/pass",
+                                    {"channel_id": "ch1", "plate": "A339058",
+                                     "track_id": "good1"})
+            rec = json.loads(body)
+            self.assertTrue(rec.get("counted"), "合法车牌必须照常计数")
+            self.assertEqual(self._totals(base)["in"], before + 1)
+
+    def test_02_simulate_without_plate_counts(self):
+        """纯测过线(没传车牌)照常计数 —— 车牌闸不能把"没车牌"也拒了。"""
+        with self._hub() as base:
+            before = self._totals(base)["in"]
+            code, body = self._post(base + "/api/simulate/pass",
+                                    {"channel_id": "ch1", "track_id": "nopl"})
+            self.assertEqual(code, 200, f"实得 {code}: {body}")
+            rec = json.loads(body)
+            self.assertTrue(rec.get("counted"), "没传车牌应当照常计数")
+            self.assertEqual(self._totals(base)["in"], before + 1)
+
+    def test_03_tripwire_not_deduped_away_by_plate_event(self):
+        """同 track 的 [车牌] 与 [Tripwire]: 后者不能被顶掉; 同源两条仍去重。"""
+        hub, counter, db, relay = make_hub(SANDBOX)
+        w = LogTailWatcher("/nonexistent", hub)
+        plate_line = ('[ch1] [车牌] track=100 cls=1 score=0.93 box=388x607@(1531,1) '
+                      'roi=138x160@(1704,220) 裁剪=106x48 两行 -> "A339058"')
+        tw_line = "[Tripwire] ch1 进 track=100 cls=1 @(100,200) -> IN"
+
+        ev_plate = w._parse(plate_line)
+        self.assertIsNotNone(ev_plate)
+        self.assertEqual(ev_plate["source"], "plate_log")
+        self.assertTrue(w._dedup(ev_plate), "车牌事件第一次必须放行")
+
+        ev_tw = w._parse(tw_line)
+        self.assertIsNotNone(ev_tw)
+        self.assertEqual(ev_tw["source"], "tripwire")
+        self.assertTrue(w._dedup(ev_tw),
+                        "★ 权威的 [Tripwire] 不能被早到的 [车牌] 顶掉")
+
+        # 两条【同源】的 [Tripwire] 在 60 秒内仍必须去重
+        ev_tw2 = w._parse(tw_line)
+        self.assertFalse(w._dedup(ev_tw2), "同源 [Tripwire] 仍必须被去重")
+        self.assertGreaterEqual(hub.input_stats.get("suppressed_dup_track", 0), 1)
+
+    def test_04_one_vehicle_counts_once(self):
+        """同一辆车两条事件(车牌 + 过线) -> 计数只加一次, 两条都进审计。"""
+        hub, counter, db, relay = make_hub(SANDBOX)
+        plate_ev = {"channel_id": "ch1", "track_id": "100",
+                    "plate": "A339058", "source": "plate_log"}
+        tw_ev = {"channel_id": "ch1", "track_id": "100", "direction": "in",
+                 "plate": "A339058", "source": "tripwire"}
+        hub.handle_event(plate_ev)
+        hub.handle_event(tw_ev)
+        self.assertEqual(counter.totals()["in"], 1,
+                         "★ 同一辆车当天只能数一次(否则与板端对不上)")
+        rows = db.recent(50)
+        self.assertEqual(len(rows), 2, "两条事件都要进审计表")
+
+    def test_05_tripwire_counts_when_track_not_counted_yet(self):
+        """权威过线事件: 该 track 还没数过时照常计数。"""
+        hub, counter, db, relay = make_hub(SANDBOX)
+        r = hub.handle_event({"channel_id": "ch1", "track_id": "9001",
+                              "direction": "in", "plate": "",
+                              "source": "tripwire"})
+        self.assertTrue(r["counted"], "权威过线事件必须计数")
+        self.assertEqual(counter.totals()["in"], 1)
+
+    # ------------------------------------------------------------------
+    @contextlib.contextmanager
+    def _hub(self):
+        """起一个沙盒中枢(只听回环), 退出时杀净。"""
+        if _port_busy(PORT):
+            self.fail(f"端口 {PORT} 已被占用 —— 先停掉占用它的进程再跑单测")
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(PROJ, "scripts", "gate_hub.py"),
+             "--data-dir", SANDBOX, "--port", str(PORT), "--dry-run",
+             "--no-log-tail"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            base = f"http://127.0.0.1:{PORT}"
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(base + "/api/status", timeout=1) as _r:
+                        _r.read()
+                    break
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.2)
+            else:
+                self.fail("沙盒中枢 15 秒内没起来")
+            yield base
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+    # ------------------------------------------------------------------
+    def _totals(self, base):
+        with urllib.request.urlopen(base + "/api/status", timeout=5) as r:
+            return json.loads(r.read().decode())["totals"]
+
+    def _post(self, url, body, timeout=8):
+        req = urllib.request.Request(url, method="POST",
+                                     data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read().decode("utf-8", "replace")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
