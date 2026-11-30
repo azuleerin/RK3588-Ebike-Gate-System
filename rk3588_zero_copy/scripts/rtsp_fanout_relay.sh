@@ -53,7 +53,23 @@ LOG_FILE=/tmp/rtsp_fanout.log
 #   同样的覆盖机制在 gate.env.local 里, 读不到就用 /var/log 兜底。
 GATE_ENV_LOCAL="${GATE_ENV_LOCAL:-/home/seeed/.config/rk-gate/gate.env.local}"
 GATE_LOG_DIR=""
-[ -r "$GATE_ENV_LOCAL" ] && GATE_LOG_DIR=$(sed -n 's/^GATE_LOG_DIR=//p' "$GATE_ENV_LOCAL" | tail -1)
+# ★ C0(2026-11-30): 这里只【读数据】, 绝不 source 外挂配置 ——
+#   解析规则与 scripts/gate_env_local.sh 的字面量解析器逐条对齐:
+#   只认 GATE_LOG_DIR=, 值两端空白剥掉, 两侧成对引号剥掉。
+#   (不 source 那个文件: 它是【数据】, 里面写什么都不该被执行。)
+if [ -r "$GATE_ENV_LOCAL" ]; then
+    _v=$(sed -n 's/^GATE_LOG_DIR=//p' "$GATE_ENV_LOCAL" | tail -1)
+    _v="${_v#"${_v%%[![:space:]]*}"}"
+    _v="${_v%"${_v##*[![:space:]]}"}"
+    if [ "${#_v}" -ge 2 ]; then
+        case "$_v" in
+            \"*\") _v="${_v:1:${#_v}-2}" ;;
+            \'*\') _v="${_v:1:${#_v}-2}" ;;
+        esac
+    fi
+    GATE_LOG_DIR="$_v"
+    unset _v
+fi
 FANOUT_LOG="${GATE_LOG_DIR:-/var/log}/rk-gate-fanout.log"
 
 usage() {

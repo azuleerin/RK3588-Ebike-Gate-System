@@ -43,7 +43,19 @@ GATE_ENV_LOCAL = "/home/seeed/.config/rk-gate/gate.env.local"
 
 
 def read_env_file(path: str) -> dict:
-    """读一份 KEY=VALUE 配置(只读数据, 不执行)。"""
+    """读一份 KEY=VALUE 配置(只读数据, 不执行)。
+
+    ★ C0(2026-11-30): 解析规则与 scripts/gate_env_local.sh 的【字面量解析器】
+      逐条对齐 —— 两侧必须一致, 否则看门狗盯的目录和控制台读的目录
+      就不可能是同一个:
+        · 空行、# 开头的行 —— 跳过
+        · 【export 开头的行 —— 跳过】("export " 是 shell 里的独立语句,
+          不属于任何值; 写端也从不生成它。旧版这里是把 export 前缀剥掉
+          再取值, 与 shell 侧的新解析器行为不一致, 现已统一)
+        · KEY=VALUE 按【第一个】= 切分, 值两端空白剥掉
+        · 值两侧【成对】的引号("..." 或 '...')剥掉
+    ★ 本函数只做"读数据", 永远不会执行文件里的任何东西。
+    """
     out = {}
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -52,7 +64,7 @@ def read_env_file(path: str) -> dict:
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 if line.startswith("export "):
-                    line = line[7:].lstrip()
+                    continue
                 k, _, v = line.partition("=")
                 v = v.strip()
                 if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":

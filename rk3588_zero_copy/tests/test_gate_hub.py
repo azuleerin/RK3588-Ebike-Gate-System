@@ -38,6 +38,7 @@ from drivers.led_driver import (LedDriver, PLATE_UNKNOWN, build_display,  # noqa
 from drivers.relay_driver import RelayDriver  # noqa: E402
 from hub_config import DraftConfig  # noqa: E402
 from hub_inputs import LogTailWatcher  # noqa: E402
+from render_channels_to_env import (ConfigError, render, validate)  # noqa: E402
 from hub_view import render_page  # noqa: E402
 
 SANDBOX = "/tmp/gate_hub_test"
@@ -57,6 +58,41 @@ BASE_CFG = {
         for i in (1, 2, 3, 4)
     ],
 }
+
+
+# ★ C0 对拍基准: BASE_CFG 的渲染结果, 由【加固前】的渲染器生成并逐字抄下来。
+#   用途: 加固只允许"拒绝更多", 不允许改变合法配置的输出 —— 这条基准就是那道尺子。
+_RENDER_GOLDEN = (
+    '# ============================================================================\n'
+    '# gate.env.local —— 由 render_channels_to_env.py 从 channels.json 渲染生成\n'
+    '#   ★ 仓库外文件, 权限 600。里面可能带相机凭据, 严禁提交进 Git。\n'
+    '#   ★ 不要手工改这个文件 —— 改 channels.json 再重新渲染。\n'
+    '#   ★ 渲染器已做防注入校验: 值里含引号/换行/$( 等字符会直接报错退出。\n'
+    '# ============================================================================\n'
+    '\n'
+    'GATE_SN=RK3588-GATE-01\n'
+    '\n'
+    '# --- ch1 门1 (in) ---\n'
+    'GATE_CH1=rtsp://127.0.0.1:8555/live\n'
+    'GATE_CH1_KIND=near\n'
+    'GATE_TRIPWIRE_CH1=1,2,3,4\n'
+    '\n'
+    '# --- ch2 门2 (in) ---\n'
+    'GATE_CH2=rtsp://127.0.0.1:8555/live\n'
+    'GATE_CH2_KIND=near\n'
+    'GATE_TRIPWIRE_CH2=1,2,3,4\n'
+    '\n'
+    '# --- ch3 门3 (in) ---\n'
+    'GATE_CH3=rtsp://127.0.0.1:8555/live\n'
+    'GATE_CH3_KIND=near\n'
+    'GATE_TRIPWIRE_CH3=1,2,3,4\n'
+    '\n'
+    '# --- ch4 门4 (in) ---\n'
+    'GATE_CH4=rtsp://127.0.0.1:8555/live\n'
+    'GATE_CH4_KIND=near\n'
+    'GATE_TRIPWIRE_CH4=1,2,3,4\n'
+    '\n'
+)
 
 
 def make_hub(data_dir: str, cfg=None, **relay_kw):
@@ -611,6 +647,231 @@ int main(){
         html = render_page(hub.status()).decode()
         self.assertNotIn("secret", html, "页面不许出现 RTSP 密码")
         self.assertIn("***:***@192.168.8.100:8557", html)
+
+
+# ===========================================================================
+# C0 安全: 配置渲染链与 gate.env.local 的 root 命令注入防护
+# ===========================================================================
+class TestC0InjectionHardening(unittest.TestCase):
+    """C0(2026-11-30): 写端白名单 + 读端字面量解析, 彻底断掉 root 命令注入。
+
+    ★ 这组用例对应的已实测漏洞:
+        install_gate_service.sh:90 以【root】身份 source scripts/gate_env_local.sh,
+        而旧版 gate_env_local.sh 里是 `. "$GATE_ENV_LOCAL"` —— 数据文件里的
+        任意一行都会以 root 身份被执行。叠加 web_console 监听 0.0.0.0:8080
+        且 /hub/api/* 反代无鉴权, 构成 LAN -> root 的命令执行路径。
+
+    ★ 防御是【双端】的, 两边都要测:
+        写端(render_channels_to_env.py): 白名单校验 + 单引号安全转义
+        读端(gate_env_local.sh):         纯字面量解析, 绝不 source 数据文件
+    """
+
+    # ---- 至少 5 类恶意 payload(任务书点名的那几类都在) ----
+    #   第 3 列 allow_in_comment: 该 payload 是否只对"赋值型字段"才危险。
+    #   ★ location 只出现在【注释行】里(render() 把它写成 "# --- ch1 xxx ---"),
+    #     不是赋值 —— 所以纯空格在 location 里是无害的(允许),
+    #     而在 rtsp_url / sn 这种会变成 KEY=VALUE 的字段里是"命令 + 参数",
+    #     必须硬拒绝。其余带元字符的 payload 在任何字段里都要拒绝。
+    PAYLOADS = [
+        ("命令替换", "$(touch /tmp/pwn)", False),
+        ("反引号", "`id`", False),
+        ("换行注入", "x\nrm -rf /tmp/zzz", False),
+        ("分号", ";id", False),
+        ("引号包裹", "' ; id ; '", False),
+        ("管道", "|id", False),
+        ("与号", "&&id", False),
+        ("重定向", ">id", False),
+        ("反斜杠", "a\\b", False),
+        ("export", "export GATE_X=1", False),
+        ("空格拆命令", "x id", True),
+        ("美元符", "$HOME", False),
+        ("花括号", "${IFS}", False),
+        ("星号通配", "*", False),
+    ]
+
+    MARKER = "/tmp/gate_hub_c0_pwn_marker"
+
+    # ------------------------------------------------------------------
+    # ① 写端: validate() 必须硬拒绝每一类 payload
+    # ------------------------------------------------------------------
+    def test_01_validate_rejects_every_payload(self):
+        """白名单校验: 任何 payload 都必须被硬拒绝, 且给出明确 reason。"""
+        for name, payload, allow_in_comment in self.PAYLOADS:
+            fields = ["rtsp_url", "sn"]
+            if not allow_in_comment:
+                fields.append("location")
+            for field in fields:
+                with self.subTest(field=field, payload=name):
+                    cfg = json.loads(json.dumps(BASE_CFG))
+                    if field == "rtsp_url":
+                        cfg["channels"][0]["rtsp_url"] = "rtsp://h/" + payload
+                    elif field == "sn":
+                        cfg["device"]["sn"] = payload
+                    else:
+                        cfg["channels"][0]["location"] = payload
+                    with self.assertRaises(ConfigError) as cm:
+                        validate(cfg)
+                    reason = str(cm.exception)
+                    self.assertTrue(reason.strip(),
+                                    "拒绝时必须给出明确 reason")
+                    self.assertIn(field.split(".")[0], reason)
+
+    # ------------------------------------------------------------------
+    # ①b 边界: location 只进注释行, 纯空格无害 —— 但必须【真的】只进注释
+    # ------------------------------------------------------------------
+    def test_01b_location_space_lands_in_comment_only(self):
+        """location 允许空格, 但它只能出现在注释行里(绝不能变成赋值)。"""
+        cfg = json.loads(json.dumps(BASE_CFG))
+        cfg["channels"][0]["location"] = "东门 出口"
+        text = render(validate(cfg))
+        self.assertIn("# --- ch1 东门 出口 (in) ---", text)
+        # 全文里不允许出现以 location 内容开头的赋值行
+        for line in text.splitlines():
+            if line.startswith("#"):
+                continue
+            self.assertNotIn("东门 出口", line,
+                             "location 只允许出现在注释行里")
+
+    # ------------------------------------------------------------------
+    # ② 写端: 渲染器 CLI 对恶意配置必须非零退出, 且不产出文件
+    # ------------------------------------------------------------------
+    def test_02_renderer_cli_rejects_payload(self):
+        """渲染器命令行入口: 恶意配置必须 exit!=0 且【不写输出文件】。"""
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "channels.json")
+            out_path = os.path.join(td, "gate.env.local")
+            for name, payload, _allow_in_comment in self.PAYLOADS:
+                with self.subTest(payload=name):
+                    cfg = json.loads(json.dumps(BASE_CFG))
+                    cfg["channels"][0]["rtsp_url"] = "rtsp://h/" + payload
+                    with open(cfg_path, "w", encoding="utf-8") as f:
+                        json.dump(cfg, f, ensure_ascii=False)
+                    r = subprocess.run(
+                        [sys.executable, os.path.join(PROJ, "scripts",
+                                                      "render_channels_to_env.py"),
+                         "--config", cfg_path, "--out", out_path],
+                        capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(r.returncode, 0,
+                                        f"payload {name!r} 必须被渲染器拒绝")
+                    self.assertFalse(os.path.exists(out_path),
+                                     f"payload {name!r} 不该产出配置文件")
+
+    # ------------------------------------------------------------------
+    # ③ 读端: 即使人工往 gate.env.local 写了恶意行, 也【绝不执行】
+    # ------------------------------------------------------------------
+    def test_03_safe_reader_never_executes(self):
+        """读端是核心: 数据文件里的任何内容都只当【字面量】。
+
+        ★ 这一条是整个 C0 的关键 —— 写端再严, 只要读端还在 source,
+          一行手写进去的 payload 就能以 root 身份跑起来。
+        """
+        m1, m2, m3 = self.MARKER, self.MARKER + "2", self.MARKER + "3"
+        for p in (m1, m2, m3):
+            if os.path.exists(p):
+                os.unlink(p)
+        self.addCleanup(lambda: [os.unlink(p) for p in (m1, m2, m3)
+                                 if os.path.exists(p)])
+
+        evil = "\n".join([
+            "# 恶意外挂配置(人工写入, 模拟被篡改)",
+            "GATE_EVIL1=$(touch %s)" % m1,
+            "GATE_EVIL2=`touch %s`" % m2,
+            "GATE_EVIL3=x; touch %s" % m3,
+            "GATE_EVIL4=' ; touch %s ; '" % m3,
+            "GATE_EVIL5=a && touch %s" % m3,
+            "GATE_EVIL6=%s" % m3,
+            "export GATE_EVIL7=touch %s" % m3,
+            "PATH=/tmp/c0_hijacked_path",
+            "LD_PRELOAD=/tmp/evil.so",
+            "",
+        ])
+        vals = self._read_with_safe_reader(evil)
+
+        # ★ 一个命令都不许被执行
+        for p in (m1, m2, m3):
+            self.assertFalse(os.path.exists(p),
+                             f"★ 注入被执行了, 标记文件已生成: {p}")
+
+        # ★ 值必须是【字面量原文】, 不是执行结果
+        self.assertIn("$(touch", vals.get("GATE_EVIL1", ""))
+        self.assertIn("`touch", vals.get("GATE_EVIL2", ""))
+        self.assertIn("; touch", vals.get("GATE_EVIL3", ""))
+        self.assertIn("touch", vals.get("GATE_EVIL5", ""))
+        # "export " 开头的行不匹配 GATE_ 前缀规则 -> 必须被跳过
+        self.assertNotIn("GATE_EVIL7", vals)
+        # ★ 非 GATE_ 前缀的键一律不许碰 —— 旧版 source 时
+        #   "PATH=..." 会把调用方的 PATH 整个换掉, 那是另一条注入面。
+        self.assertNotIn("/tmp/c0_hijacked_path", vals.get("PATH", ""),
+                         "外挂配置不许改写调用方的 PATH")
+        self.assertNotEqual(vals.get("LD_PRELOAD", ""), "/tmp/evil.so",
+                            "外挂配置不许设置 LD_PRELOAD")
+
+    # ------------------------------------------------------------------
+    # ④ 读端: 合法配置的解析结果必须与旧版(source)逐项一致
+    # ------------------------------------------------------------------
+    def test_04_safe_reader_parses_legit_values(self):
+        """读端改成字面量解析后, 合法配置的解析结果不许变。"""
+        legit = "\n".join([
+            "# 正常外挂配置",
+            "GATE_SN=RK3588-GATE-01",
+            "GATE_CH1=rtsp://127.0.0.1:8555/live",
+            'GATE_CH2_IPM="300,622;1500,643;1450,877;550,819"',
+            "GATE_TRIPWIRE_CH1=700,880,1200,880",
+            "GATE_CJK='苏N'",
+            "",
+        ])
+        vals = self._read_with_safe_reader(legit)
+        self.assertEqual(vals.get("GATE_SN"), "RK3588-GATE-01")
+        self.assertEqual(vals.get("GATE_CH1"), "rtsp://127.0.0.1:8555/live")
+        # 成对引号要剥掉(旧版 source 时引号是 shell 语法, 也不进值)
+        self.assertEqual(vals.get("GATE_CH2_IPM"),
+                         "300,622;1500,643;1450,877;550,819")
+        self.assertEqual(vals.get("GATE_TRIPWIRE_CH1"), "700,880,1200,880")
+        # 单引号里的 CJK 值也要剥掉引号
+        self.assertEqual(vals.get("GATE_CJK"), "苏N")
+
+    # ------------------------------------------------------------------
+    # ⑤ 无回归对拍: 合法配置的渲染结果与加固前逐字节一致
+    # ------------------------------------------------------------------
+    def test_05_render_is_byte_identical_for_legit_config(self):
+        """加固不能改变正常配置的渲染结果(逐字节)。"""
+        expected = _RENDER_GOLDEN
+        cfg = json.loads(json.dumps(BASE_CFG))
+        got = render(validate(cfg))
+        self.assertEqual(got, expected,
+                         "合法配置的渲染结果与加固前不一致 —— 出现了回归")
+
+    # ------------------------------------------------------------------
+    def _read_with_safe_reader(self, env_text: str) -> dict:
+        """用新的字面量解析器读一份 env 文本, 返回 {键: 值}。"""
+        script = os.path.join(PROJ, "scripts", "gate_env_local.sh")
+        self.assertTrue(os.path.exists(script), "找不到 gate_env_local.sh")
+        with tempfile.TemporaryDirectory() as td:
+            env_path = os.path.join(td, "gate.env.local")
+            with open(env_path, "w", encoding="utf-8") as f:
+                f.write(env_text)
+            # 在子 shell 里 source 解析器, 再把关心的变量打印成 KEY=VALUE
+            code = (
+                '. "' + script + '" >/dev/null 2>&1\n'
+                'for _v in $(compgen -A variable | grep "^GATE_" | sort); do\n'
+                '  printf "%s=%s\\n" "$_v" "${!_v}"\n'
+                'done\n'
+                # PATH / LD_PRELOAD 一并打出来 —— 用来证明它们没被外挂配置改写
+                'printf "PATH=%s\\n" "$PATH"\n'
+                'printf "LD_PRELOAD=%s\\n" "${LD_PRELOAD-}"\n'
+            )
+            env = dict(os.environ)
+            env["GATE_ENV_LOCAL"] = env_path
+            r = subprocess.run(["bash", "-c", code], capture_output=True,
+                               text=True, env=env, timeout=30)
+            self.assertEqual(r.returncode, 0,
+                             f"解析器退出码异常: {r.stderr[:300]}")
+        out = {}
+        for line in r.stdout.splitlines():
+            if "=" in line:
+                k, _, v = line.partition("=")
+                out[k] = v
+        return out
 
 
 if __name__ == "__main__":

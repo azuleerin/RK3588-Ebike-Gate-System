@@ -945,8 +945,14 @@ def read_gate_env(path: str) -> dict:
     ★ 为什么不用 shell 的 source: 配置文件是被"读"的数据。
       source 会执行里面的一切 —— 万一将来有人在里面写了一行命令,
       一个只读接口就能在生产机上执行它。
-    ★ 线上 gate.env 被 systemd EnvironmentFile= 和 run_gate_service.sh 读两遍,
-      所以按约定【不含 export】; 这里仍然兼容 export 前缀, 防止有人加了之后静默读不到。
+    ★ C0(2026-11-30): 解析规则与 scripts/gate_env_local.sh 的【字面量解析器】
+      逐条对齐 —— 两侧必须一致:
+        · 空行、# 开头的行 —— 跳过
+        · 【export 开头的行 —— 跳过】("export " 是 shell 里的独立语句,
+          不属于任何值; 写端也从不生成它。旧版这里把 export 前缀剥掉再取值,
+          与 shell 侧的新解析器行为不一致, 现已统一)
+        · KEY=VALUE 按【第一个】= 切分, 值两端空白剥掉
+        · 值两侧【成对】的引号("..." 或 '...')剥掉
     """
     out: dict = {}
     if not path:
@@ -958,7 +964,7 @@ def read_gate_env(path: str) -> dict:
                 if not line or line.startswith("#"):
                     continue
                 if line.startswith("export "):
-                    line = line[7:].lstrip()
+                    continue
                 if "=" not in line:
                     continue
                 key, _, val = line.partition("=")
