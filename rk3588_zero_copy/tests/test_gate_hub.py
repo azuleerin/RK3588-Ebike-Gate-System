@@ -1505,5 +1505,152 @@ class TestC13OperatorAndWording(unittest.TestCase):
                 return e.code, e.read().decode("utf-8", "replace")
 
 
+# ===========================================================================
+# C3: 跨天启动要补写 daily_summary, 且 before_in/out 必须是真实值
+# ===========================================================================
+class TestC3StartupRolloverArchive(unittest.TestCase):
+    """C3: 跨天启动的归档与审计。
+
+    ★ 修之前的两个真 bug:
+      ① hub_counter.load() 跨天时【直接归零】, 旧计数当场丢失 ——
+         于是 gate_hub.daily_rollover() 短路(它看到 date 已是今天),
+         archive_day() 永远不触发 => daily_summary 里【没有昨日那一行】。
+      ② gate_hub 启动路径写的 reset_audit 把 before_in/before_out
+         【写死 0, 0】—— 审计表里"归零前是多少"是假的。
+    """
+
+    YESTERDAY_IN = 15
+    YESTERDAY_OUT = 9
+
+    def setUp(self):
+        # ★ 这一组自己会写 count_state.json / audit.db, 必须每次从干净状态开始,
+        #   否则上一轮跑过的残留会让"归档行数"的断言莫名其妙地变大。
+        shutil.rmtree(os.path.join(SANDBOX, "c3"), ignore_errors=True)
+        for f in ("c3_idem.db", "c3_idem.db-wal", "c3_idem.db-shm"):
+            p = os.path.join(SANDBOX, f)
+            if os.path.exists(p):
+                os.remove(p)
+        os.makedirs(SANDBOX, exist_ok=True)
+
+    # ------------------------------------------------------------------
+    def test_01_startup_archives_yesterday_and_real_counts(self):
+        """昨天 in=15/out=9 -> 启动后今日归零, 归档表与审计表都要有真实值。"""
+        from datetime import datetime, timedelta
+        yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+
+        data_dir = os.path.join(SANDBOX, "c3")
+        shutil.rmtree(data_dir, ignore_errors=True)
+        os.makedirs(data_dir, exist_ok=True)
+        # 造一个"昨天"的状态文件: ch1 进10出5 + ch2 进5出4 = 总计 15/9
+        with open(os.path.join(data_dir, "count_state.json"), "w") as f:
+            json.dump({"date": yesterday,
+                       "counts": {"ch1": {"in": 10, "out": 5},
+                                  "ch2": {"in": 5, "out": 4}}}, f)
+
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(PROJ, "scripts", "gate_hub.py"),
+             "--data-dir", data_dir, "--port", str(PORT), "--dry-run",
+             "--no-log-tail"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.time() + 15
+            status = None
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(
+                            f"http://127.0.0.1:{PORT}/api/status", timeout=1) as _r:
+                        status = json.loads(_r.read().decode())
+                    break
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.2)
+            self.assertIsNotNone(status, "沙盒中枢 15 秒内没起来")
+
+            # ---- 今日归零: 内存与磁盘都要是 0 ----
+            self.assertEqual(status["date"], today(), "日期必须是今天")
+            tot_in = sum(c["in"] for c in status["counts"].values())
+            tot_out = sum(c["out"] for c in status["counts"].values())
+            self.assertEqual(tot_in, 0, "内存里的今日计数必须归零")
+            self.assertEqual(tot_out, 0, "内存里的今日计数必须归零")
+
+            with open(os.path.join(data_dir, "count_state.json")) as f:
+                on_disk = json.load(f)
+            self.assertEqual(on_disk["date"], today(), "磁盘上的日期必须是今天")
+            self.assertEqual(sum(c["in"] for c in on_disk["counts"].values()), 0,
+                             "磁盘上的计数必须归零")
+
+            # ---- daily_summary: 昨天那一行 ----
+            summary = self._rows(data_dir, "daily_summary")
+            self.assertTrue(summary, "daily_summary 里必须有归档行")
+            self.assertEqual(len(summary), 1, "只应归档一天")
+            row = summary[0]
+            self.assertEqual(row["date"], yesterday, "归档的日期必须是昨天")
+            self.assertEqual(row["in_count"], self.YESTERDAY_IN,
+                             "归档的进数必须是真实值")
+            self.assertEqual(row["out_count"], self.YESTERDAY_OUT,
+                             "归档的出数必须是真实值")
+
+            # ---- reset_audit: before_in/out 必须是真实值 ----
+            audits = self._rows(data_dir, "reset_audit")
+            self.assertTrue(audits, "reset_audit 里必须有 startup 条目")
+            last = audits[-1]
+            self.assertEqual(last["kind"], "startup")
+            self.assertEqual(last["operator"], "startup")
+            self.assertEqual(last["before_in"], self.YESTERDAY_IN,
+                             "before_in 不能写死 0")
+            self.assertEqual(last["before_out"], self.YESTERDAY_OUT,
+                             "before_out 不能写死 0")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+    # ------------------------------------------------------------------
+    def test_02_archive_is_idempotent(self):
+        """同一份快照重复归档, daily_summary 仍然只有一行(不写重)。"""
+        import sqlite3
+        from hub_audit import AuditDB
+        db_path = os.path.join(SANDBOX, "c3_idem.db")
+        db = AuditDB(db_path)
+        try:
+            snap = {"date": "2020-01-01", "in": 15, "out": 9, "counts": {}}
+            db.archive_startup_rollover(snap)
+            db.archive_startup_rollover(snap)
+        finally:
+            db.close()
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT date,in_count,out_count FROM daily_summary").fetchall()
+            self.assertEqual(len(rows), 1, "重复归档不能写重")
+            self.assertEqual(rows[0], ("2020-01-01", 15, 9))
+            audits = conn.execute(
+                "SELECT kind,before_in,before_out FROM reset_audit").fetchall()
+            self.assertEqual(len(audits), 2, "reset_audit 是流水, 每次都记")
+            self.assertEqual(audits[0], ("startup", 15, 9))
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    def _rows(self, data_dir: str, table: str):
+        """直接读沙盒的 SQLite 审计表。"""
+        import sqlite3
+        db = os.path.join(data_dir, "audit.db")
+        conn = sqlite3.connect(db)
+        try:
+            cur = conn.execute(f"SELECT * FROM {table}")
+            cols = [c[0] for c in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

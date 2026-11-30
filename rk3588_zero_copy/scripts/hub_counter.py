@@ -35,13 +35,23 @@ class Counter:
         self.lock = threading.RLock()
         self.date = today()
         self.counts = {f"ch{i}": {"in": 0, "out": 0} for i in (1, 2, 3, 4)}
+        # ★ 跨天时 load() 会把计数归零, 归零【之前】的快照留在这里,
+        #   好让调用方去写 daily_summary / reset_audit。
+        #   没有它的话, 昨日的计数在 load() 里就没了 —— 归档表拿不到,
+        #   审计表里"归零前是多少"也只能写死 0,0。
+        self.rolled_snapshot = None
         # ★ 首次 load 的结果要留着给调用方: 跨天时 load() 会把计数归零并返回
         #   "rolled", 而【再调一次】就只会返回 "loaded" —— 那样"跨天启动"的
         #   reset_audit 条目就永远写不进去了(自查时发现的真 bug)。
         self.loaded_state = self.load()
 
     def load(self) -> str:
-        """读回计数。返回 "loaded" / "fresh" / "rolled"(跨天已归零)。"""
+        """读回计数。返回 "loaded" / "fresh" / "rolled"(跨天已归零)。
+
+        ★ 跨天时: 先把【旧的一天】的计数完整快照到 self.rolled_snapshot,
+          再把内存与磁盘原子重置为今日 0/0。快照里有旧日期、总进/总出与
+          各通道明细, 供调用方补写 daily_summary 与 reset_audit。
+        """
         with self.lock:
             raw = {}
             if os.path.exists(self.path):
@@ -55,9 +65,16 @@ class Counter:
                 c = raw.get("counts", {}).get(cid, {})
                 self.counts[cid] = {"in": int(c.get("in", 0)), "out": int(c.get("out", 0))}
             if self.date != today():
+                # ★ 先取旧账, 再归零 —— 顺序反了昨日的数就永远丢了
+                prev_date = self.date
+                prev_counts = json.loads(json.dumps(self.counts))
+                prev_in = sum(c["in"] for c in self.counts.values())
+                prev_out = sum(c["out"] for c in self.counts.values())
                 self.date = today()
                 self.counts = {f"ch{i}": {"in": 0, "out": 0} for i in (1, 2, 3, 4)}
                 self.save()
+                self.rolled_snapshot = {"date": prev_date, "in": prev_in,
+                                        "out": prev_out, "counts": prev_counts}
                 return "rolled"
             return "loaded" if raw else "fresh"
 

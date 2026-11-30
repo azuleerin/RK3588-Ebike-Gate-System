@@ -79,6 +79,26 @@ class AuditDB:
                 (now_iso(), kind, reason, operator, before_in, before_out))
             self.conn.commit()
 
+    def archive_startup_rollover(self, snap: dict,
+                                 reason: str = "跨天启动, 计数归零") -> None:
+        """跨天启动: 补写 daily_summary(昨日那一行) 与 reset_audit。
+
+        ★ 以前这里只写了一条 reset_audit, 而且 before_in/before_out 写死 0,0 ——
+          昨日的计数在 Counter.load() 归零时就已经丢了, 归档表拿不到那一行,
+          审计表里"归零前是多少"也是假的。现在拿【归零前的真实快照】来写。
+        ★ daily_summary 用 INSERT OR REPLACE => 幂等, 重复启动不会写重。
+        ★ snap 就是 Counter.rolled_snapshot:
+            {"date": 旧日期, "in": 总进, "out": 总出, "counts": 各通道明细}
+        """
+        if not snap:
+            return
+        date = str(snap.get("date") or "")
+        prev_in = int(snap.get("in", 0))
+        prev_out = int(snap.get("out", 0))
+        if date:
+            self.archive_day(date, prev_in, prev_out)
+        self.add_reset("startup", reason, "startup", prev_in, prev_out)
+
     def recent(self, n: int = 50) -> list:
         """最近的通行事件(倒序)。★ location 一起取出来 ——
         页面要显示"地点"这一列, 不然前端只能自己拿通道号去猜。"""

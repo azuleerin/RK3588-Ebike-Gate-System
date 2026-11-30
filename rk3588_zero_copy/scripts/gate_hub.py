@@ -411,8 +411,8 @@ def main() -> int:
     db = AuditDB(os.path.join(args.data_dir, "audit.db"))
     draft = DraftConfig(base, os.path.join(args.data_dir, "channels.draft.json"))
     if counter.loaded_state == "rolled":
-        # 跨天启动: 计数已在 Counter.load() 里归零, 这里补一条审计
-        db.add_reset("startup", "跨天启动, 计数归零", "startup", 0, 0)
+        # 跨天启动: 补写 daily_summary(昨日那一行) 与 reset_audit —— 用归零前的真实计数
+        db.archive_startup_rollover(counter.rolled_snapshot or {})
 
     led = LedDriver(transport="dry-run" if args.dry_run else "rs485")
     relay = RelayDriver(transport="dry-run" if args.dry_run else "rs485")
