@@ -24,6 +24,12 @@ set -u
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
 ENV_FILE="$PROJ/config/gate.env"
 [ -r "$ENV_FILE" ] && . "$ENV_FILE"
+# ★ C0 安全外挂(2026-11-30): 与 gate_watchdog.sh / run_gate_service.sh 加载【同一份】
+#   gate_env_local.sh —— P-9 之后日志目录由仓库外的 gate.env.local 决定
+#   (config/gate.env 是 Git 跟踪的禁改文件), 体检必须跟生产看的同一个目录。
+#   该文件不存在时什么都不做, 行为与改造前逐字节一致。
+# shellcheck disable=SC1091
+[ -r "$PROJ/scripts/gate_env_local.sh" ] && . "$PROJ/scripts/gate_env_local.sh"
 
 UNIT=rk-gate.service
 LOG_DIR="${GATE_LOG_DIR:-/var/log}"
