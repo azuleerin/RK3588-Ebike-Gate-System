@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hmac
 import json
 import os
 import queue
@@ -1339,6 +1340,43 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    # -------------------------------------------------- C6 鉴权
+    def _presented_token(self) -> str:
+        """从请求头里取访问口令。
+
+        ★ 两种带法都认: 自定义头 X-Gate-Token, 或标准的 Authorization: Bearer。
+        """
+        tok = (self.headers.get("X-Gate-Token") or "").strip()
+        if not tok:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                tok = auth[7:].strip()
+        return tok
+
+    def _authorized(self, method: str, path: str) -> bool:
+        """写操作的口令校验。
+
+        ★ 放行返回 True; 不放行时【已经回了 401】, 返回 False。
+        ★ 只读接口一律放行 —— 看板的日常使用不受影响。
+        """
+        if not is_write_method(method) or not is_sensitive_path(path):
+            return True
+        if AUTH_MODE == "open":
+            return True
+        if AUTH_MODE == "deny":
+            # ★ 没配口令 + 又不是本机回环 => 一律拒绝。
+            #   提示语在启动时打印(见 main()), 这里只回标准的 401 JSON。
+            self._send(401, json.dumps({"ok": False, "error": "unauthorized"}))
+            return False
+        # "token": 恒定时间比对, 防时序侧信道
+        given = self._presented_token()
+        ok = bool(given) and hmac.compare_digest(
+            given.encode("utf-8"), AUTH_TOKEN.encode("utf-8"))
+        if not ok:
+            self._send(401, json.dumps({"ok": False, "error": "unauthorized"}))
+            return False
+        return True
+
     # -------------------------------------------------- Phase 2 中枢代理
     def _proxy_hub(self, method: str, subpath: str, body: bytes = b"") -> None:
         """把请求转发给 127.0.0.1:18080 的业务中枢。
@@ -1541,6 +1579,9 @@ class Handler(BaseHTTPRequestHandler):
     # -------------------------------------------------------------- POST
     def do_POST(self):
         path = self.path.split("?", 1)[0].split("#", 1)[0]
+        # ★ C6: 写操作先过口令校验(不放行时已经回了 401)
+        if not self._authorized("POST", path):
+            return
         if path.startswith("/hub/api/"):
             n = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(n) if n else b""
@@ -1618,6 +1659,32 @@ class Handler(BaseHTTPRequestHandler):
                                "error": "" if ok else self.client.last_error},
                               ensure_ascii=False))
 
+    # -------------------------------------------------------------- PUT / DELETE
+    # ★ C6: 这两个方法之前没实现, BaseHTTPRequestHandler 会回 501。
+    #   现在补上, 并且【同样过口令校验】—— 免得以后有人加了个 PUT 写接口
+    #   却忘了鉴权(那正是本次要堵的洞)。
+    def do_PUT(self):
+        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        if not self._authorized("PUT", path):
+            return
+        if path.startswith("/hub/api/"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            self._proxy_hub("PUT", path[len("/hub"):], raw)
+            return
+        self._send(404, json.dumps({"error": "not found"}))
+
+    def do_DELETE(self):
+        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        if not self._authorized("DELETE", path):
+            return
+        if path.startswith("/hub/api/"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            self._proxy_hub("DELETE", path[len("/hub"):], raw)
+            return
+        self._send(404, json.dumps({"error": "not found"}))
+
 
 # ===========================================================================
 # 前端页面
@@ -1645,6 +1712,11 @@ PAGE = r"""<!DOCTYPE html>
   .dot.off{background:var(--bad)}
   .meta{color:var(--dim);font-size:12px}
   .meta b{color:var(--fg);font-weight:600}
+  /* ---- C6: 管理口令输入框 ---- */
+  .metatok{display:flex;align-items:center;gap:6px;margin-left:auto}
+  .metatok input{background:#0f141b;border:1px solid var(--line);border-radius:6px;
+                 color:var(--fg);padding:4px 8px;font-size:12px;width:170px}
+  .metatok .vtab{margin-top:0;padding:3px 8px;font-size:11.5px}
   main{padding:16px 22px;display:flex;flex-direction:column;gap:14px}
   .row{display:grid;gap:14px}
   .row.ctrl{grid-template-columns:minmax(430px,1fr) minmax(430px,1.2fr)}
@@ -1830,6 +1902,12 @@ PAGE = r"""<!DOCTYPE html>
   <span class="meta">设备 <b id="sn">-</b></span>
   <span class="meta">Broker <b id="broker">-</b></span>
   <span class="meta">更新 <b id="upd">-</b></span>
+  <!-- ★ C6: 管理口令(只存 sessionStorage, 关掉标签页即失效) -->
+  <span class="metatok">
+    <input id="tok" type="password" placeholder="管理口令(写操作需要)" autocomplete="off">
+    <button class="vtab" onclick="saveTok()">记住</button>
+    <button class="vtab" onclick="clearTok()">清除</button>
+  </span>
   <span class="vtabs" id="viewtabs">
     <button class="vtab prod" id="tab-prod">生产监控(rk_gate 只读)</button>
     <button class="vtab" id="tab-demo">演示调试(rk_zero_copy)</button>
@@ -2062,6 +2140,37 @@ PAGE = r"""<!DOCTYPE html>
 <script>
 "use strict";
 // =====================================================================
+// C6: 管理口令 —— 只放 sessionStorage(关掉标签页就没了),
+//   不进 URL、不写进源码、也不落到服务器上。
+//   写操作(/api/control /api/stress /api/rtsp)由后端校验 X-Gate-Token;
+//   只读接口一律不需要, 看板照常可用。
+// =====================================================================
+const TOK_KEY='gate_console_token';
+function getTok(){try{return sessionStorage.getItem(TOK_KEY)||'';}catch(e){return '';}}
+function setTok(v){try{ if(v){sessionStorage.setItem(TOK_KEY,v);}
+                       else {sessionStorage.removeItem(TOK_KEY);} }catch(e){}}
+function saveTok(){
+  const e=document.getElementById('tok');
+  setTok(e?(e.value||'').trim():'');
+  toast(e&&(e.value||'').trim() ? '管理口令已记住(本次会话有效)' : '管理口令已清除');
+}
+function clearTok(){
+  setTok(''); const e=document.getElementById('tok'); if(e){e.value='';}
+  toast('管理口令已清除');
+}
+function tokHeaders(h){
+  const t=getTok();
+  const o=Object.assign({}, h||{});
+  if(t){o['X-Gate-Token']=t;}
+  return o;
+}
+// 写操作统一的 401 提示 —— 用户看到的是"要去填口令", 不是"HTTP 401"
+function authErr(r){
+  if(r.status===401) return '未授权: 请在页面顶部填入管理口令(写操作需要)';
+  return null;
+}
+(function(){const e=document.getElementById('tok'); if(e){e.value=getTok();}})();
+// =====================================================================
 // 迷你图表(纯 canvas, 不引任何 CDN —— 现场 PC 经常没有外网)
 // =====================================================================
 function niceMax(v){
@@ -2242,9 +2351,10 @@ async function sendControl(key, value){
   try{
     const r = await fetch("/api/control", {
       method:"POST",
-      headers:{"Content-Type":"application/json"},
+      headers:tokHeaders({"Content-Type":"application/json"}),
       body:JSON.stringify(body)
     });
+    if(authErr(r)){ rollback(key, authErr(r)); return; }
     const j = await r.json();
     if(!j.ok){
       rollback(key, "下发失败, 已回滚: " + (j.error||"未知错误"));
@@ -2277,9 +2387,10 @@ $("btn-stress").addEventListener("click", async ()=>{
   try{
     const r = await fetch("/api/stress", {
       method:"POST",
-      headers:{"Content-Type":"application/json"},
+      headers:tokHeaders({"Content-Type":"application/json"}),
       body:JSON.stringify({on: !stressOn})
     });
+    if(authErr(r)){ toast(authErr(r), true); return; }
     const j = await r.json();
     if(!j.ok){
       toast("压测指令下发失败: "+(j.error||"未知错误"), true);
@@ -2338,9 +2449,10 @@ $("btn-rtsp-test").addEventListener("click", async ()=>{
   try{
     const r = await fetch("/api/rtsp/test", {
       method:"POST",
-      headers:{"Content-Type":"application/json"},
+      headers:tokHeaders({"Content-Type":"application/json"}),
       body:JSON.stringify({url:url})
     });
+    if(authErr(r)){ setSrcMsg("❌ "+authErr(r), "bad"); toast(authErr(r), true); return; }
     const j = await r.json();
     if(j.ok){
       setSrcMsg("✅ 连通 — " + j.host + ":" + j.port +
@@ -2368,9 +2480,10 @@ $("btn-rtsp-apply").addEventListener("click", async ()=>{
   try{
     const r = await fetch("/api/rtsp", {
       method:"POST",
-      headers:{"Content-Type":"application/json"},
+      headers:tokHeaders({"Content-Type":"application/json"}),
       body:JSON.stringify({url:url})
     });
+    if(authErr(r)){ setSrcMsg("❌ "+authErr(r), "bad"); toast(authErr(r), true); return; }
     const j = await r.json();
     if(!j.ok){
       setSrcMsg("❌ " + (j.error||"地址不合法"), "bad");
@@ -2761,6 +2874,79 @@ tick();
 
 
 # ===========================================================================
+# C6 鉴权: 写操作的管理口令
+# ===========================================================================
+# ★ 要解决的问题:
+#   控制台默认监听 0.0.0.0:8080(--bind 的默认值), 而 /hub/api/* 的写操作
+#   代理、/api/control、/api/rtsp、/api/stress 【零鉴权】——
+#   同网段任意主机都能改配置、清零计数、触发抬杆模拟。
+#
+# ★ 策略(只保护【写】, 只读看板照常可用):
+#   访问令牌来源(优先级从高到低):
+#     1) 命令行 --auth-token <token>
+#     2) 环境变量 GATE_CONSOLE_TOKEN
+#     3) 本地文件 /home/seeed/.config/rk-gate/console.token (chmod 600)
+#   一个都没配到时:
+#     · 监听本机回环(127.0.0.1) —— 放行(反正只有本机能访问)
+#     · 监听其它地址             —— 【拒绝所有写操作】(401)并打印设置提示
+#   配到令牌时: 写操作必须带 X-Gate-Token 或 Authorization: Bearer <token>,
+#   用 hmac.compare_digest 做恒定时间比对(防时序侧信道)。
+#
+# ★ 为什么只锁写操作:
+#   看板的只读接口(/、/api/state、/api/gate_state、/hub/api/status …)
+#   是现场最常用的东西, 锁了就没法用。真正有破坏性的是写操作。
+DEFAULT_TOKEN_FILE = "/home/seeed/.config/rk-gate/console.token"
+
+# 鉴权状态(由 main() 填; 模块级是为了让 Handler 能直接读)
+AUTH_TOKEN = ""          # 配好的访问令牌(空 = 没配到)
+AUTH_MODE = "open"       # "open"=放行 | "token"=要口令 | "deny"=一律拒绝
+AUTH_SOURCE = "未配置"
+
+# 需要口令保护的路径(且只对【写方法】生效)
+SENSITIVE_PATHS = ("/api/control", "/api/rtsp", "/api/rtsp/test", "/api/stress")
+WRITE_METHODS = ("POST", "PUT", "DELETE", "PATCH")
+
+
+def bind_is_loopback(bind: str) -> bool:
+    """监听地址是不是本机回环(只有本机能访问)。"""
+    return (bind or "").strip() in ("127.0.0.1", "::1", "localhost")
+
+
+def load_auth_token(cli_token: str = "", token_file: str = "") -> tuple:
+    """按优先级取访问口令。返回 (token, 来源说明)。
+
+    ★ 口令文件必须在仓库外、权限 600 —— 它等价于密码, 不能进 Git。
+    """
+    if cli_token and cli_token.strip():
+        return cli_token.strip(), "--auth-token"
+    env = (os.environ.get("GATE_CONSOLE_TOKEN") or "").strip()
+    if env:
+        return env, "环境变量 GATE_CONSOLE_TOKEN"
+    path = token_file or DEFAULT_TOKEN_FILE
+    tok = ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+    except OSError:
+        tok = ""
+    if tok:
+        return tok, f"文件 {path}"
+    return "", "未配置"
+
+
+def is_write_method(method: str) -> bool:
+    """这个 HTTP 方法算不算"写"。"""
+    return (method or "").upper() in WRITE_METHODS
+
+
+def is_sensitive_path(path: str) -> bool:
+    """这个路径上的写操作要不要口令。"""
+    if path.startswith("/hub/api/"):
+        return True
+    return path in SENSITIVE_PATHS
+
+
+# ===========================================================================
 # 入口
 # ===========================================================================
 
@@ -2782,7 +2968,28 @@ def main() -> int:
     ap.add_argument("--no-video", action="store_true",
                     help="完全不拉视频(只做监控/配置面板)。生产上默认就靠自动探测, "
                          "这个开关是给'连都不该去连'的场景用的")
+    # ★ C6: 写操作的管理口令
+    ap.add_argument("--auth-token", default="",
+                    help="写操作的管理口令。给定了就按这个校验; "
+                         "不给则依次读环境变量 GATE_CONSOLE_TOKEN、"
+                         "以及 %s" % DEFAULT_TOKEN_FILE)
+    ap.add_argument("--token-file", default=DEFAULT_TOKEN_FILE,
+                    help="访问口令文件路径(应 chmod 600, 且在仓库外)")
     args = ap.parse_args()
+
+    # ---- C6: 决定鉴权模式 ----
+    global AUTH_TOKEN, AUTH_MODE, AUTH_SOURCE
+    _tok, _src = load_auth_token(args.auth_token, args.token_file)
+    AUTH_TOKEN = _tok
+    AUTH_SOURCE = _src
+    if AUTH_TOKEN:
+        AUTH_MODE = "token"
+    elif bind_is_loopback(args.bind):
+        # 只有本机能访问 —— 放行, 但要把"怎么开鉴权"讲清楚
+        AUTH_MODE = "open"
+    else:
+        # 监听面暴露给整个网段, 却没配口令 => 写操作一律拒绝
+        AUTH_MODE = "deny"
 
     global RTSP_CONFIG_FILE
     if not args.rtsp_config:
@@ -2892,6 +3099,27 @@ def main() -> int:
           f"  生产设备号={','.join(gate_sns)}", flush=True)
     print(f"[web] 生产主题: {len(gate_result_topics)} 个分通道结果 + "
           f"{len(gate_tripwire_topics)} 个过线计数", flush=True)
+    # ---- C6: 把鉴权状态讲清楚 ----
+    if AUTH_MODE == "token":
+        print(f"[web] 鉴权: 已启用(来源: {AUTH_SOURCE}); "
+              f"写操作需带请求头 X-Gate-Token 或 Authorization: Bearer <口令>", flush=True)
+    elif AUTH_MODE == "open":
+        print(f"[web] 鉴权: 未配置口令, 但监听 {args.bind} 是本机回环 —— "
+              f"只允许本机访问, 写操作放行。", flush=True)
+        print(f"[web]   若要监听整个网段, 请设置口令(任选其一):", flush=True)
+        print(f"[web]     1) export GATE_CONSOLE_TOKEN='<你的口令>'", flush=True)
+        print(f"[web]     2) install -m 600 /dev/null {DEFAULT_TOKEN_FILE} && "
+              f"printf '%s' '<你的口令>' > {DEFAULT_TOKEN_FILE}", flush=True)
+        print(f"[web]     3) python3 scripts/web_console.py --auth-token '<你的口令>'", flush=True)
+    else:
+        print(f"[web] ★ 鉴权: 未配置访问口令, 且监听 {args.bind} 不是本机回环 —— "
+              f"所有写操作一律 401 拒绝。", flush=True)
+        print(f"[web]   只读看板照常可用; 要开写操作请设置口令(任选其一):", flush=True)
+        print(f"[web]     1) export GATE_CONSOLE_TOKEN='<你的口令>'", flush=True)
+        print(f"[web]     2) install -m 600 /dev/null {DEFAULT_TOKEN_FILE} && "
+              f"printf '%s' '<你的口令>' > {DEFAULT_TOKEN_FILE}", flush=True)
+        print(f"[web]     3) python3 scripts/web_console.py --auth-token '<你的口令>'", flush=True)
+        print(f"[web]     4) 或改为只监听本机: --bind 127.0.0.1", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

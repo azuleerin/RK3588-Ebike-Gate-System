@@ -67,6 +67,11 @@ pre{background:#0b0d10;padding:10px;border-radius:6px;font-size:12px;overflow:au
 img.snap{width:100%;max-width:320px;border:1px solid #333;border-radius:6px;
  margin-top:6px;display:block}
 #evwrap{max-height:340px;overflow:auto}
+/* ---- C6: 管理口令 ---- */
+.tokbox{background:#161a21;border:1px solid #2a2f38;border-radius:8px;padding:8px 10px;
+ margin-bottom:12px;font-size:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.tokbox input{width:190px}
+.tokbox button{margin-top:0;padding:3px 8px;font-size:12px}
 </style></head><body>"""
 
 
@@ -182,6 +187,15 @@ def render_page(st: dict) -> bytes:
     stats = fmt_input_stats(st.get("input_stats", {}) or {})
     return (HTML_HEAD +
             f"<h1>门禁业务中枢 · 4 路配置</h1>"
+            # ★ C6: 管理口令输入框 —— 只存 sessionStorage(关掉标签页即失效),
+            #   不进 URL、不写进源码、不落盘到服务器。
+            "<div class='tokbox'>"
+            "<input id='tok' type='password' placeholder='管理口令(改配置/清零需要)' "
+            "autocomplete='off'>"
+            "<button onclick=\"saveTok()\">记住</button>"
+            "<button class='ghost' onclick=\"clearTok()\">清除</button>"
+            "<span class='hint' id='tokhint'></span>"
+            "</div>"
             f"<div class='bar'>"
             f"<div>统计日期 <b>{esc(st.get('date', ''))}</b> · "
             f"中枢今日计数 进 <b>{esc(tot.get('in', 0))}</b> / "
@@ -215,9 +229,42 @@ const BASE = (_P === '') ? '/api' : _P + '/api';
 function say(id, txt, cls){const e=document.getElementById('msg-'+id);
   if(e){e.textContent=txt; e.className='msg '+(cls||'');}}
 
-async function j(u,o){const r=await fetch(u,o);
+// ★ C6: 管理口令 —— 只放 sessionStorage(关掉标签页就没了),
+//   不进 URL、不写进源码、也不落到服务器上。
+//   写操作由 web_console.py 校验 X-Gate-Token 头; 只读接口不需要。
+const TOK_KEY='gate_console_token';
+function getTok(){try{return sessionStorage.getItem(TOK_KEY)||'';}catch(e){return '';}}
+function setTok(v){try{ if(v){sessionStorage.setItem(TOK_KEY,v);}
+                       else {sessionStorage.removeItem(TOK_KEY);} }catch(e){}}
+function saveTok(){
+  const v=(document.getElementById('tok').value||'').trim();
+  setTok(v);
+  const h=document.getElementById('tokhint');
+  if(h){h.textContent = v ? '已记住(本次会话有效)' : '已清除';}
+}
+function clearTok(){
+  setTok(''); document.getElementById('tok').value='';
+  const h=document.getElementById('tokhint');
+  if(h){h.textContent='已清除';}
+}
+(function(){const e=document.getElementById('tok');
+  if(e){e.value=getTok();
+    const h=document.getElementById('tokhint');
+    if(h&&getTok()){h.textContent='已记住(本次会话有效)';}}})();
+
+async function j(u,o){
+  o=o||{};
+  o.headers=Object.assign({}, o.headers||{});
+  const t=getTok();
+  if(t){o.headers['X-Gate-Token']=t;}
+  const r=await fetch(u,o);
   let d=null; try{d=await r.json();}catch(e){d=null;}
-  if(!r.ok){throw new Error((d&&(d.reason||d.error))||('HTTP '+r.status));}
+  if(!r.ok){
+    if(r.status===401){
+      throw new Error('未授权: 请在页面顶部填入管理口令(改配置/清零需要)');
+    }
+    throw new Error((d&&(d.reason||d.error))||('HTTP '+r.status));
+  }
   return d;}
 
 function num(id){const e=document.getElementById(id);

@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -872,6 +873,275 @@ class TestC0InjectionHardening(unittest.TestCase):
                 k, _, v = line.partition("=")
                 out[k] = v
         return out
+
+
+# ===========================================================================
+# C6 安全: web_console 的写操作鉴权
+# ===========================================================================
+class TestC6ConsoleAuth(unittest.TestCase):
+    """C6(2026-11-30): 控制台写操作必须带管理口令。
+
+    ★ 要堵的洞:
+      web_console.py 默认监听 0.0.0.0:8080, 而 /hub/api/* 的写操作代理、
+      /api/control、/api/rtsp、/api/stress 【零鉴权】——
+      同网段任意主机都能改配置、清零计数、触发抬杆模拟。
+
+    ★ 保护范围: 只锁【写】。只读看板(/、/api/state、/api/gate_state、
+      /hub/api/status、/hub/api/records …)一律放行, 日常使用不受影响。
+    """
+
+    TOKEN = "c6-test-token-9d2f"
+
+    # 需要保护的写接口
+    HUB_WRITES = ("/hub/api/count/reset", "/hub/api/config/apply")
+    CONSOLE_WRITES = ("/api/control", "/api/rtsp", "/api/rtsp/test", "/api/stress")
+
+    # ------------------------------------------------------------------
+    # ① 进程内: 三种模式 + 读写路径的判定
+    # ------------------------------------------------------------------
+    def test_01_modes_and_path_rules(self):
+        """模式判定与路径判定 —— 不起服务, 纯逻辑。"""
+        import web_console
+
+        # 回环判定
+        for b in ("127.0.0.1", "::1", "localhost"):
+            self.assertTrue(web_console.bind_is_loopback(b), b)
+        for b in ("0.0.0.0", "192.168.8.77", "", "10.0.0.5"):
+            self.assertFalse(web_console.bind_is_loopback(b), b)
+
+        # 写方法判定
+        for m in ("POST", "PUT", "DELETE", "PATCH", "post"):
+            self.assertTrue(web_console.is_write_method(m), m)
+        for m in ("GET", "HEAD", "OPTIONS"):
+            self.assertFalse(web_console.is_write_method(m), m)
+
+        # 敏感路径判定 —— 这些路径上有【写】接口, 写操作要口令
+        #   (注意: 敏感 != 只读也被锁。/api/rtsp 与 /hub/api/* 的 GET 是只读的,
+        #    照样放行; 是不是放行由"写方法 + 敏感路径"两条一起决定。)
+        for p in self.HUB_WRITES + self.CONSOLE_WRITES:
+            self.assertTrue(web_console.is_sensitive_path(p), p)
+        # /hub/api/* 整个命名空间都算"含写接口" —— 中枢的写操作全在它下面
+        self.assertTrue(web_console.is_sensitive_path("/hub/api/status"))
+        self.assertTrue(web_console.is_sensitive_path("/hub/api/records"))
+        for p in ("/", "/api/state", "/api/gate_state", "/hub"):
+            self.assertFalse(web_console.is_sensitive_path(p), p)
+
+    # ------------------------------------------------------------------
+    # ② 进程内: 三种模式下的放行/拒绝
+    # ------------------------------------------------------------------
+    def test_02_authorize_matrix(self):
+        """口令模式的判定矩阵: 没带/带错 => 401, 带对 => 放行。"""
+        import web_console
+
+        class _Fake:
+            """_authorized 只用到 headers / _presented_token / _send。"""
+            # 借 Handler 的实现(它只读 self.headers)
+            _presented_token = web_console.Handler._presented_token
+
+            def __init__(self, headers=None):
+                self.headers = headers or {}
+                self.sent = None
+
+            def _send(self, code, body, ctype="application/json; charset=utf-8"):
+                self.sent = (code, body)
+
+        old_token, old_mode = web_console.AUTH_TOKEN, web_console.AUTH_MODE
+        try:
+            web_console.AUTH_TOKEN = self.TOKEN
+            web_console.AUTH_MODE = "token"
+
+            # 没带口令 => 401
+            h = _Fake()
+            self.assertFalse(web_console.Handler._authorized(h, "POST",
+                                                             "/hub/api/count/reset"))
+            self.assertEqual(h.sent[0], 401)
+            self.assertEqual(json.loads(h.sent[1]),
+                             {"ok": False, "error": "unauthorized"})
+
+            # 口令错 => 401
+            h = _Fake({"X-Gate-Token": "wrong-token"})
+            self.assertFalse(web_console.Handler._authorized(h, "POST",
+                                                             "/hub/api/count/reset"))
+            self.assertEqual(h.sent[0], 401)
+
+            # 口令对 => 放行
+            h = _Fake({"X-Gate-Token": self.TOKEN})
+            self.assertTrue(web_console.Handler._authorized(h, "POST",
+                                                            "/hub/api/count/reset"))
+            self.assertIsNone(h.sent, "放行时不该回任何响应")
+
+            # Bearer 头也认
+            h = _Fake({"Authorization": "Bearer " + self.TOKEN})
+            self.assertTrue(web_console.Handler._authorized(h, "POST",
+                                                            "/hub/api/count/reset"))
+
+            # 只读接口永远放行(不带口令)
+            h = _Fake()
+            self.assertTrue(web_console.Handler._authorized(h, "GET",
+                                                           "/hub/api/records"))
+            self.assertIsNone(h.sent)
+
+            # "deny" 模式(没配口令 + 非回环) => 一律 401
+            web_console.AUTH_MODE = "deny"
+            h = _Fake({"X-Gate-Token": self.TOKEN})
+            self.assertFalse(web_console.Handler._authorized(h, "POST",
+                                                             "/hub/api/count/reset"))
+            self.assertEqual(h.sent[0], 401)
+
+            # "open" 模式(没配口令 + 回环) => 放行
+            web_console.AUTH_MODE = "open"
+            h = _Fake()
+            self.assertTrue(web_console.Handler._authorized(h, "POST",
+                                                            "/hub/api/count/reset"))
+        finally:
+            web_console.AUTH_TOKEN, web_console.AUTH_MODE = old_token, old_mode
+
+    # ------------------------------------------------------------------
+    # ③ 令牌来源优先级
+    # ------------------------------------------------------------------
+    def test_03_token_sources_priority(self):
+        """命令行 > 环境变量 > 文件。"""
+        import web_console
+
+        with tempfile.TemporaryDirectory() as td:
+            tf = os.path.join(td, "console.token")
+            with open(tf, "w", encoding="utf-8") as f:
+                f.write("from-file\n")
+
+            tok, src = web_console.load_auth_token("from-cli", tf)
+            self.assertEqual(tok, "from-cli")
+            self.assertIn("--auth-token", src)
+
+            old = os.environ.get("GATE_CONSOLE_TOKEN")
+            try:
+                os.environ["GATE_CONSOLE_TOKEN"] = "from-env"
+                tok, src = web_console.load_auth_token("", tf)
+                self.assertEqual(tok, "from-env")
+                self.assertIn("GATE_CONSOLE_TOKEN", src)
+            finally:
+                if old is None:
+                    os.environ.pop("GATE_CONSOLE_TOKEN", None)
+                else:
+                    os.environ["GATE_CONSOLE_TOKEN"] = old
+
+            tok, src = web_console.load_auth_token("", tf)
+            self.assertEqual(tok, "from-file")
+            self.assertIn(tf, src)
+
+            tok, src = web_console.load_auth_token("", os.path.join(td, "nope"))
+            self.assertEqual(tok, "")
+            self.assertEqual(src, "未配置")
+
+    # ------------------------------------------------------------------
+    # ④ 真 HTTP: 无口令 / 错口令 => 401; 正确口令 => 正常透传
+    # ------------------------------------------------------------------
+    def test_04_http_auth_behaviour(self):
+        """起真的中枢 + 控制台, 用真的 HTTP 请求验三种情况。"""
+        for p in (PORT, PROXY_PORT):
+            if _port_busy(p):
+                self.fail(f"端口 {p} 已被占用 —— 先停掉占用它的进程再跑单测")
+
+        hub_proc = subprocess.Popen(
+            [sys.executable, os.path.join(PROJ, "scripts", "gate_hub.py"),
+             "--data-dir", SANDBOX, "--port", str(PORT), "--dry-run",
+             "--no-log-tail"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        con_proc = None
+        try:
+            base = f"http://127.0.0.1:{PORT}"
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(base + "/api/status", timeout=1) as _r:
+                        _r.read()
+                    break
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.2)
+            else:
+                self.fail("沙盒中枢 15 秒内没起来")
+
+            con_proc = subprocess.Popen(
+                [sys.executable, os.path.join(PROJ, "scripts", "web_console.py"),
+                 "--http-port", str(PROXY_PORT), "--bind", "127.0.0.1",
+                 "--auth-token", self.TOKEN,
+                 "--rtsp-config", os.path.join(SANDBOX, "rtsp.json")],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            pbase = f"http://127.0.0.1:{PROXY_PORT}"
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(pbase + "/api/state", timeout=1) as _r:
+                        _r.read()
+                    break
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.2)
+            else:
+                self.fail("沙盒控制台 20 秒内没起来")
+
+            # ---- ① 不带口令 => 401 ----
+            for path in self.HUB_WRITES:
+                code, body = self._post(pbase + path, {"reason": "c6 测试"})
+                self.assertEqual(code, 401, f"{path} 不带口令必须 401, 实得 {code}")
+                self.assertEqual(json.loads(body),
+                                 {"ok": False, "error": "unauthorized"})
+
+            # ---- ② 口令错 => 401 ----
+            for path in self.HUB_WRITES:
+                code, _ = self._post(pbase + path, {"reason": "c6 测试"},
+                                     token="wrong-token")
+                self.assertEqual(code, 401, f"{path} 口令错必须 401, 实得 {code}")
+
+            # ---- ③ 口令对 => 正常透传到中枢 ----
+            code, body = self._post(pbase + "/hub/api/count/reset",
+                                    {"reason": "c6 测试"}, token=self.TOKEN)
+            self.assertEqual(code, 200, f"口令对必须放行, 实得 {code}: {body}")
+            self.assertTrue(json.loads(body).get("ok"))
+
+            code, body = self._post(pbase + "/hub/api/config/apply", {},
+                                    token=self.TOKEN)
+            self.assertEqual(code, 200, f"口令对必须放行, 实得 {code}: {body}")
+
+            # ---- ④ 只读接口不带口令照常 200(看板基本使用不受影响) ----
+            for path in ("/api/state", "/hub/api/status", "/hub/api/records"):
+                code, _ = self._get(pbase + path)
+                self.assertEqual(code, 200, f"只读 {path} 必须 200, 实得 {code}")
+
+            # ---- ⑤ 控制台自己的写接口同样受保护 ----
+            code, _ = self._post(pbase + "/api/control", {"mpp": True})
+            self.assertEqual(code, 401, "/api/control 不带口令必须 401")
+            code, _ = self._post(pbase + "/api/stress", {"on": True})
+            self.assertEqual(code, 401, "/api/stress 不带口令必须 401")
+        finally:
+            for proc in (con_proc, hub_proc):
+                if proc is not None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+    # ------------------------------------------------------------------
+    def _get(self, url, timeout=5):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                return r.status, r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            with e:                      # 401 也要把 body 读完并关掉
+                return e.code, e.read().decode("utf-8", "replace")
+
+    def _post(self, url, body, token=None, timeout=5):
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["X-Gate-Token"] = token
+        req = urllib.request.Request(url, method="POST",
+                                     data=json.dumps(body).encode(),
+                                     headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read().decode("utf-8", "replace")
 
 
 if __name__ == "__main__":
