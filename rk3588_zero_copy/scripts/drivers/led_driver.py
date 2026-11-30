@@ -75,11 +75,22 @@ def crc16(data: bytes, init: int = 0xFFFF) -> int:
     return crc & 0xFFFF
 
 
-def to_gbk(text: str) -> bytes:
-    """UTF-8 文本 -> GBK。GBK 不支持的字符用 GB18030 兜底(仍是中文控制卡能显示的)。"""
+def to_gbk(text: str, strict: bool = True):
+    """UTF-8 文本 -> GBK 字节。
+
+    ★ C7(2026-11-30): 与 src/led_serial.cc 的 LedSerial::utf8_to_gbk 对齐。
+      C++ 那边是 iconv 严格转 GBK, 转不了就【不发送】并返回 false;
+      Python 以前却是 "gbk 失败 -> gb18030 + errors='replace'" —— 把编不进去的
+      字符悄悄换成 "?" 发出去, 屏幕上出现乱码, 而驱动还报"发送成功"。
+      现在默认严格(strict=True): 编不进去返回 None, 由调用方告警并拒绝发包。
+      ★ strict=False 时才退回 gb18030(replace), 仅供"尽力显示"的场合。
+      ★ C++ 侧是冻结文件, 只在 Python 侧对齐 —— 行为向 C++ 看齐, 不改 C++。
+    """
     try:
         return text.encode("gbk")
     except UnicodeEncodeError:
+        if strict:
+            return None
         return text.encode("gb18030", errors="replace")
 
 
@@ -100,8 +111,10 @@ def build_packet(cmd: int, data: bytes, seq: int = 0) -> bytes:
 
 def build_show_text_frame(text: str, duration_sec: int = 10, row: int = ROW_FIRST,
                           color: int = COLOR_RED, seq: int = 0) -> bytes:
-    """临显一行的帧。"""
+    """临显一行的帧。★ 转不成 GBK 时返回空字节(= 拒绝发包)。"""
     gbk = to_gbk(text)
+    if gbk is None:
+        return b""
     if len(gbk) > TEXT_MAX_BYTES:
         gbk = gbk[:TEXT_MAX_BYTES]           # 协议上限, 超出部分截断
     data = bytes([row & 0xFF, duration_sec & 0xFF, color & 0xFF, 0x00]) + gbk
@@ -109,8 +122,10 @@ def build_show_text_frame(text: str, duration_sec: int = 10, row: int = ROW_FIRS
 
 
 def build_tts_frame(text: str) -> bytes:
-    """语音合成帧(0xFD 开头)。"""
+    """语音合成帧(0xFD 开头)。★ 转不成 GBK 时返回空字节(= 拒绝发包)。"""
     gbk = to_gbk(text)
+    if gbk is None:
+        return b""
     data_area = bytes([TTS_CMD_SPEAK, TTS_ENC_GBK]) + gbk
     frame = bytearray([TTS_HEAD])
     frame += bytes([(len(data_area) >> 8) & 0xFF, len(data_area) & 0xFF])
@@ -405,14 +420,29 @@ class LedDriver:
 
     def show_text(self, text: str, duration_sec: int = 10, row: int = ROW_FIRST,
                   color: int = COLOR_RED) -> bool:
-        """屏幕临显一行。"""
-        return self._send(build_show_text_frame(text, duration_sec, row, color, self.seq))
+        """屏幕临显一行。
+
+        ★ C7: 转不成 GBK 就【拒绝发包】并告警 —— 与 C++ 的 show_text 一致
+          (C++: utf8_to_gbk 失败 -> 打印告警 -> return false, 一个字节都不发)。
+          以前 Python 会把编不进去的字符换成 "?" 悄悄发出去, 屏幕上是乱码,
+          而驱动还报"发送成功"。
+        """
+        frame = build_show_text_frame(text, duration_sec, row, color, self.seq)
+        if not frame:
+            print(f"[led] 临显文本无法转成 GBK, 已拒绝发送: {text}",
+                  file=sys.stderr)
+            return False
+        return self._send(frame)
 
     def speak(self, text: str) -> bool:
         """语音播报一句。"""
         frame = build_tts_frame(text)
         if not frame:
-            print("[led] TTS 帧超长, 已丢弃", file=sys.stderr)
+            if to_gbk(text) is None:
+                print(f"[led] 语音文本无法转成 GBK, 已拒绝发送: {text}",
+                      file=sys.stderr)
+            else:
+                print("[led] TTS 帧超长, 已丢弃", file=sys.stderr)
             return False
         time.sleep(0.06)              # 与 C++ 版一致: 指令之间至少留 60ms
         return self.t.write(frame)

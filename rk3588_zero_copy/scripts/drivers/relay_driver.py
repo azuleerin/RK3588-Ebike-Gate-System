@@ -145,6 +145,10 @@ class RelayDriver:
         else:
             self.t = _SerialTransport(serial_port, baud)
         self._lock = threading.Lock()
+        # ★ C8: 关闭标志与在途脉冲线程 —— 退出时要先落杆, 且不能有新的脉冲
+        #   在"落杆之后"又把杆吸合上去。
+        self._closing = False
+        self._pulse_threads = []
         self._last_fire = {}          # (channel_id, track_id) -> 时间戳
         self._pulses = []             # (闭合时刻, 断开时刻) —— 实测脉冲时长用
         self._stats = {"triggered": 0, "refused": 0,
@@ -213,6 +217,11 @@ class RelayDriver:
         self._mark_fired(channel_id, track_id)
         self._stats["triggered"] += 1
         th = threading.Thread(target=self._pulse, args=(channel_id,), daemon=True)
+        with self._lock:
+            if self._closing:
+                # ★ C8: 正在关闭就不许再抬杆了 —— 否则刚落下的杆又会被吸合
+                return {"ok": False, "reason": "正在关闭, 不再抬杆", "pulse_ms": 0}
+            self._pulse_threads.append(th)
         th.start()
         return {"ok": True, "reason": "", "pulse_ms": self.pulse_ms}
 
@@ -229,12 +238,63 @@ class RelayDriver:
             except Exception:  # noqa: BLE001
                 pass
             self._pulses.append((t0, time.monotonic()))
+            with self._lock:
+                me = threading.current_thread()
+                if me in self._pulse_threads:
+                    self._pulse_threads.remove(me)
 
     def stats(self) -> dict:
         return dict(self._stats)
 
+    def force_release(self) -> bool:
+        """强制落杆(幂等): 等在途脉冲收尾, 再给 4 个通道各发一帧断开。
+
+        ★ C8(2026-11-30): 退出时若正处在 500 ms 脉冲的【吸合】态,
+          光 close() 串口是不够的 —— 吸合的继电器会被留在"闭合"状态,
+          门就一直开着; 而 _pulse 线程的 finally 想补发断开帧时串口已关,
+          那一帧写不出去, 于是永远落不下来。
+        ★ 为什么要【等在途脉冲】: 不等的话, 在途脉冲可能在我们的"落杆"之后
+          才写"吸合", 门就又留在开着的状态。所以先 join, 再落杆。
+        ★ 幂等: 重复调用安全。
+        """
+        with self._lock:
+            self._closing = True
+            threads = list(self._pulse_threads)
+        deadline = time.monotonic() + (self.pulse_ms / 1000.0) + 0.5
+        for th in threads:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            th.join(timeout=left)
+        ok = True
+        for i in (1, 2, 3, 4):
+            try:
+                self._write(f"ch{i}", "open")
+            except Exception:  # noqa: BLE001
+                ok = False
+        return ok
+
     def close(self) -> None:
+        """关串口前【先强制落杆】(幂等)—— 顺序不能反。"""
+        try:
+            self.force_release()
+        except Exception:  # noqa: BLE001
+            pass
         self.t.close()
+
+
+def install_exit_handler() -> None:
+    """让 SIGTERM 也走【正常的收尾流程】(也就是调用方的 finally)。
+
+    ★ C8(2026-11-30): 默认 SIGTERM 会直接杀掉进程, 什么都不跑 ——
+      于是正在吸合的继电器被留在"闭合"状态, 门一直开着, 而在途脉冲
+      线程的 finally 想补发断开帧时串口已经关了, 那一帧永远写不出去。
+      装上这个处理器后, SIGTERM 会抛 SystemExit, 调用方的 finally 就会
+      跑起来 -> relay.close() -> force_release() -> 落杆。
+    ★ 放在本模块: "退出时必须落杆"本来就是继电器安全的一部分。
+    """
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
 
 def main() -> int:

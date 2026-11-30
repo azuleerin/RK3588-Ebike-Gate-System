@@ -43,7 +43,7 @@ sys.path.insert(0, os.path.join(_HERE, "drivers"))
 
 from drivers.led_driver import (LedDriver, PLATE_UNKNOWN, build_display,  # noqa: E402
                                 complete_plate)
-from drivers.relay_driver import RelayDriver  # noqa: E402
+from drivers.relay_driver import RelayDriver, install_exit_handler  # noqa: E402
 from hub_audit import AuditDB  # noqa: E402
 from hub_config import (DraftConfig, add_driver_args, default_error_log,  # noqa: E402
                        driver_options, normalize_operator)
@@ -427,20 +427,21 @@ def main() -> int:
         print(f"[hub] 日志尾部来源: {log_path}", flush=True)
     if args.mqtt_host:
         sn = cfg.device().get("sn", "RK3588-GATE-01")
-        MqttWatcher(args.mqtt_host, args.mqtt_port,
-                    f"device/{sn}/message/up/tripwire", hub).start()
+        MqttWatcher(args.mqtt_host, args.mqtt_port, f"device/{sn}/message/up/tripwire", hub).start()
 
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     srv.daemon_threads = True
     print(f"[hub] 监听 http://127.0.0.1:{args.port}/  数据目录 {args.data_dir} "
           f"外设={'dry-run' if args.dry_run else 'live'}", flush=True)
+    # ★ C8: SIGTERM 也要走 finally, 否则进程直接死掉, 吸合的继电器留在闭合态
+    install_exit_handler()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        relay.close()          # ★ 先落杆(force_release), 再关屏
         led.close()
-        relay.close()
         db.close()
     return 0
 

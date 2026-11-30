@@ -1976,5 +1976,193 @@ class TestB5C1C2DriverWiring(unittest.TestCase):
                         pass
 
 
+# ===========================================================================
+# C7/C8: 严格 GBK 编码对齐 + 中枢退出强制落杆
+# ===========================================================================
+class TestC7C8GbkAndRelayRelease(unittest.TestCase):
+    """C7: Python 的编码策略要与冻结的 src/led_serial.cc 一致(在 Python 侧对齐);
+    C8: 中枢退出时继电器必须落杆。"""
+
+    EMOJI = "\U0001F6B5"          # 🛵 —— GBK 编不进去
+
+    # ------------------------------------------------------------------
+    # C7: 非 GBK 字符必须被【拒绝发送】
+    # ------------------------------------------------------------------
+    def test_01_python_refuses_non_gbk_text(self):
+        """Python 侧: 编不进 GBK 的字符一律拒绝发包, 不发乱码。"""
+        import io
+        import contextlib
+        from drivers.led_driver import (build_show_text_frame, build_tts_frame,
+                                        to_gbk)
+
+        self.assertIsNone(to_gbk(self.EMOJI),
+                          "★ 非 GBK 字符必须返回 None(拒绝), 不能转成乱码")
+        self.assertEqual(build_show_text_frame(self.EMOJI), b"",
+                         "非 GBK 文本不许产出帧")
+        self.assertEqual(build_tts_frame(self.EMOJI), b"",
+                         "非 GBK 语音文本不许产出帧")
+
+        from drivers.led_driver import LedDriver
+        d = LedDriver(transport="dry-run")
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            ok = d.show_text(self.EMOJI)
+        d.close()
+        self.assertFalse(ok, "show_text 必须返回 False")
+        self.assertIn("无法转成 GBK", buf.getvalue(), "必须留下明确告警")
+
+    def test_02_legal_chinese_still_works(self):
+        """合法中文/ASCII 不受影响(照常编码、照常发)。"""
+        from drivers.led_driver import to_gbk
+        self.assertEqual(to_gbk("东门"), "东门".encode("gbk"))
+        self.assertEqual(to_gbk("A339058"), b"A339058")
+
+    def test_03_cpp_reference_behaviour_matches(self):
+        """★ 与真正的 C++ 实现对拍: 编不进 GBK 时 C++ 也拒绝。
+
+        ★ C++ 侧是冻结文件, 只在 Python 侧对齐 —— 这里用 g++ 编一份
+          参考实现, 证明"两边都拒绝"这件事不是我们自己说的。
+        """
+        import shutil
+        if not shutil.which("g++"):
+            self.skipTest("没有 g++, 跳过 C++ 行为对拍")
+        src = os.path.join(PROJ, "src", "led_serial.cc")
+        hdr = os.path.join(PROJ, "include")
+        if not (os.path.exists(src) and os.path.isdir(hdr)):
+            self.skipTest("仓库里没有 led_serial.cc, 跳过")
+        main_cc = (
+            '#include "led_serial.h"\n'
+            '#include <cstdio>\n'
+            '#include <string>\n'
+            'int main(){\n'
+            '    std::string gbk;\n'
+            '    // 非 GBK 的字符(Emoji)—— C++ 侧应当转不了\n'
+            '    bool ok_emoji = rk::LedSerial::utf8_to_gbk("\\xf0\\x9f\\x9b\\xb5", gbk);\n'
+            '    // 合法中文 —— C++ 侧应当转得了\n'
+            '    bool ok_cn = rk::LedSerial::utf8_to_gbk("\\xe4\\xb8\\x9c\\xe9\\x97\\xa8", gbk);\n'
+            '    printf("%d %d\\n", ok_emoji ? 1 : 0, ok_cn ? 1 : 0);\n'
+            '    return 0;\n'
+            '}\n')
+        with tempfile.TemporaryDirectory() as td:
+            mf = os.path.join(td, "m.cc")
+            bf = os.path.join(td, "m")
+            with open(mf, "w") as f:
+                f.write(main_cc)
+            r = subprocess.run(["g++", "-O2", "-std=c++11", "-I", hdr,
+                                "-o", bf, mf, src],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                self.skipTest(f"C++ 参考编不出来: {r.stderr[:200]}")
+            out = subprocess.run([bf], capture_output=True, text=True).stdout.strip()
+        parts = out.split()
+        self.assertEqual(len(parts), 2, f"C++ 参考输出异常: {out!r}")
+        cpp_emoji, cpp_cn = parts
+        self.assertEqual(cpp_emoji, "0", "C++ 侧对非 GBK 字符必须转不了")
+
+        from drivers.led_driver import to_gbk
+        py_emoji = "0" if to_gbk(self.EMOJI) is None else "1"
+        py_cn = "0" if to_gbk("东门") is None else "1"
+        self.assertEqual(py_emoji, cpp_emoji,
+                         "★ Python 与 C++ 对非 GBK 字符的处理必须一致")
+        self.assertEqual(py_cn, cpp_cn,
+                         "Python 与 C++ 对合法中文的处理必须一致")
+
+    # ------------------------------------------------------------------
+    # C8: 退出强制落杆
+    # ------------------------------------------------------------------
+    def test_04_close_releases_relay_mid_pulse(self):
+        """脉冲刚开始就 close() —— 干跑日志里必须出现落杆(断开)指令。"""
+        import io
+        import contextlib
+        from drivers.relay_driver import RelayDriver
+        d = RelayDriver(transport="dry-run", pulse_ms=500, cooldown_sec=5.0)
+        cfg = {"detect_enabled": True, "count_enabled": True,
+               "barrier_enabled": True, "direction": "in"}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            r = d.trigger("ch1", "t1", "in", cfg)
+            self.assertTrue(r["ok"], "抬杆应当放行")
+            d.close()          # ★ 脉冲才走了 0 ms 就 close
+        log = buf.getvalue()
+        self.assertIn("0101", log,
+                      "★ 退出时必须发出落杆(断开)指令, 否则门一直开着")
+        self.assertIn("0100", log, "吸合指令应当在日志里")
+
+    def test_05_force_release_is_idempotent(self):
+        """force_release/close 幂等: 重复调用不会出事。"""
+        import io
+        import contextlib
+        from drivers.relay_driver import RelayDriver
+        d = RelayDriver(transport="dry-run", pulse_ms=200)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            d.force_release()
+            d.force_release()
+            d.close()
+            d.close()
+        self.assertIn("0101", buf.getvalue())
+
+    def test_06_trigger_refused_after_closing(self):
+        """关闭之后不许再抬杆(否则刚落下的杆又被吸合)。"""
+        from drivers.relay_driver import RelayDriver
+        d = RelayDriver(transport="dry-run", pulse_ms=200)
+        cfg = {"detect_enabled": True, "count_enabled": True,
+               "barrier_enabled": True, "direction": "in"}
+        d.close()
+        r = d.trigger("ch1", "t9", "in", cfg)
+        self.assertFalse(r["ok"], "关闭后必须拒绝抬杆")
+        self.assertIn("正在关闭", r["reason"])
+
+    def test_07_sigterm_makes_hub_release_relay(self):
+        """端到端: 给中枢发 SIGTERM -> 收尾流程必须落杆。"""
+        if _port_busy(PORT):
+            self.fail(f"端口 {PORT} 已被占用 —— 先停掉占用它的进程再跑单测")
+        import select
+        with tempfile.TemporaryDirectory() as td:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(PROJ, "scripts", "gate_hub.py"),
+                 "--data-dir", td, "--port", str(PORT), "--dry-run",
+                 "--no-log-tail"], stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT)
+            out = ""
+            try:
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    r, _, _ = select.select([proc.stdout], [], [], 0.3)
+                    if r:
+                        chunk = os.read(proc.stdout.fileno(), 65536)
+                        if chunk:
+                            out += chunk.decode("utf-8", "replace")
+                    if "监听" in out:
+                        break
+                self.assertIn("监听", out, "中枢没起来")
+                proc.terminate()          # ★ SIGTERM
+                proc.wait(timeout=10)
+                # 把剩下的输出读完
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    r, _, _ = select.select([proc.stdout], [], [], 0.2)
+                    if not r:
+                        break
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    out += chunk.decode("utf-8", "replace")
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+            self.assertIn("0101", out,
+                          "★ SIGTERM 之后必须发出落杆(断开)指令")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
