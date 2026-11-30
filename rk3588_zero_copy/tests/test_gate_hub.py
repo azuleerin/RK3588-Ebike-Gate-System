@@ -1297,5 +1297,213 @@ class TestC12ProxyStatusPassthrough(unittest.TestCase):
                 return e.code, e.read().decode("utf-8", "replace")
 
 
+# ===========================================================================
+# C13: 文案对齐 + 清零 operator 校验
+# ===========================================================================
+class TestC13OperatorAndWording(unittest.TestCase):
+    """C13(2026-11-30): ① 前端文案与真实行为一致 ② operator 不可伪造。
+
+    ★ ① 之前"应用并重启"按钮与 confirm 弹窗都承诺会自动重启 rk-gate,
+      而 apply() 其实只写文件 + 备份, 不重启任何服务 —— 误导现场。
+    ★ ② operator 是从请求体来的, 以前谁都能随便填, 审计表里的"谁干的"
+      可以任意伪造。现在只认白名单里的名字。
+    """
+
+    TOKEN = "c13-test-token"
+
+    # ------------------------------------------------------------------
+    # ① operator 白名单(纯逻辑, 不起服务)
+    # ------------------------------------------------------------------
+    def test_01_operator_whitelist(self):
+        """合法/非法 operator 的判定矩阵。"""
+        from hub_config import normalize_operator
+
+        # 合法: 中文、字母、数字、下划线、连字符, 1~32
+        for good in ("console", "张三", "operator_1", "a-b", "运维-01", "A" * 32):
+            op, err = normalize_operator(good)
+            self.assertEqual(err, "", f"{good!r} 应当合法")
+            self.assertEqual(op, good)
+
+        # 缺省 -> console
+        for empty in (None, "", "   "):
+            op, err = normalize_operator(empty)
+            self.assertEqual(err, "", f"{empty!r} 应当走缺省")
+            self.assertEqual(op, "console")
+
+        # 非法: 换行、控制字符、超长、非字符串、其它标点
+        for bad in ("a\nb", "a\rb", "a\tb", "A" * 33, "a b", "a;b", "a'b",
+                    'a"b', "a/b", "a$b", "a\\b", "../etc", "a\nrm -rf /"):
+            op, err = normalize_operator(bad)
+            self.assertNotEqual(err, "", f"{bad!r} 必须被拒绝")
+            self.assertEqual(op, "", "非法值不该给出一个可用的 operator")
+
+        op, err = normalize_operator(123)
+        self.assertNotEqual(err, "", "非字符串必须被拒绝")
+
+    # ------------------------------------------------------------------
+    # ② 页面文案: 不能承诺"会自动重启"
+    # ------------------------------------------------------------------
+    def test_02_page_has_no_misleading_restart_wording(self):
+        """渲染结果里不许出现"并重启 rk-gate"这类承诺自动重启的文案。"""
+        hub, counter, db, relay = make_hub(SANDBOX)
+        html = render_page(hub.status()).decode()
+
+        self.assertNotIn("并重启 rk-gate", html,
+                         "页面不许承诺会自动重启 rk-gate")
+        self.assertNotIn("应用并重启", html,
+                         "按钮文案不许承诺会自动重启")
+        # 新文案必须在
+        self.assertIn("生成 gate.env.local 配置", html)
+        self.assertIn("不会自动重启服务", html)
+        # 成功提示优先用服务端的 message
+        self.assertIn("d.message||d.reason", html)
+
+    # ------------------------------------------------------------------
+    # ③ gate_hub.py 行数红线
+    # ------------------------------------------------------------------
+    def test_03_gate_hub_line_budget(self):
+        """gate_hub.py 必须 <= 450 行(红线)。"""
+        path = os.path.join(PROJ, "scripts", "gate_hub.py")
+        with open(path, "r", encoding="utf-8") as f:
+            n = len(f.readlines())
+        self.assertLessEqual(n, 450, f"gate_hub.py 有 {n} 行, 超过 450 行红线")
+
+    # ------------------------------------------------------------------
+    # ④ 经反代: 非法 y2 -> 400 + 明确 reason
+    # ------------------------------------------------------------------
+    def test_04_proxy_400_with_reason(self):
+        """越界参数经反代必须回 400, 且 body 里有说得清的 reason。"""
+        with self._stack(with_hub=True) as base:
+            code, body = self._post(base + "/hub/api/channels/ch1/draft",
+                                    {"tripwire": {"x1": 700, "y1": 880,
+                                                  "x2": 1200, "y2": 99999}})
+            self.assertEqual(code, 400, f"越界必须 400, 实得 {code}: {body}")
+            data = json.loads(body)
+            self.assertFalse(data.get("ok"))
+            self.assertIn("超出范围", data.get("reason", ""))
+
+    # ------------------------------------------------------------------
+    # ⑤ operator: 非法 -> 400; 合法 -> 200 且落进 reset_audit
+    # ------------------------------------------------------------------
+    def test_05_operator_validated_end_to_end(self):
+        """带 C6 口令的清零请求: operator 非法 -> 400, 合法 -> 200 + 审计落账。"""
+        with self._stack(with_hub=True, token=self.TOKEN) as base:
+            # ---- 非法 operator ----
+            for bad in ("a\nb", "A" * 33, "bad;name", "a b"):
+                code, body = self._post(base + "/hub/api/count/reset",
+                                        {"reason": "c13 测试", "operator": bad},
+                                        token=self.TOKEN)
+                self.assertEqual(code, 400,
+                                 f"operator={bad!r} 必须 400, 实得 {code}: {body}")
+                data = json.loads(body)
+                self.assertFalse(data.get("ok"))
+                self.assertIn("operator", data.get("reason", ""))
+
+            # ---- 合法 operator ----
+            code, body = self._post(base + "/hub/api/count/reset",
+                                    {"reason": "c13 测试", "operator": "张三"},
+                                    token=self.TOKEN)
+            self.assertEqual(code, 200, f"合法 operator 必须放行, 实得 {code}: {body}")
+            self.assertTrue(json.loads(body).get("ok"))
+
+            # ---- 落进 reset_audit ----
+            rows = self._audit_rows("reset_audit")
+            self.assertTrue(rows, "reset_audit 里应有记录")
+            last = rows[-1]
+            self.assertEqual(last["operator"], "张三")
+            self.assertEqual(last["kind"], "manual")
+            self.assertEqual(last["reason"], "c13 测试")
+
+    # ------------------------------------------------------------------
+    @contextlib.contextmanager
+    def _stack(self, with_hub: bool, token: str = ""):
+        """起沙盒中枢(可选) + 控制台; 带 token 时用 C6 的令牌模式。"""
+        for p in (PORT, PROXY_PORT):
+            if _port_busy(p):
+                self.fail(f"端口 {p} 已被占用 —— 先停掉占用它的进程再跑单测")
+        hub_proc = None
+        con_proc = None
+        try:
+            if with_hub:
+                hub_proc = subprocess.Popen(
+                    [sys.executable, os.path.join(PROJ, "scripts", "gate_hub.py"),
+                     "--data-dir", SANDBOX, "--port", str(PORT), "--dry-run",
+                     "--no-log-tail"], stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT)
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    try:
+                        with urllib.request.urlopen(
+                                f"http://127.0.0.1:{PORT}/api/status", timeout=1) as _r:
+                            _r.read()
+                        break
+                    except Exception:  # noqa: BLE001
+                        time.sleep(0.2)
+                else:
+                    self.fail("沙盒中枢 15 秒内没起来")
+            cmd = [sys.executable, os.path.join(PROJ, "scripts", "web_console.py"),
+                   "--http-port", str(PROXY_PORT), "--bind", "127.0.0.1",
+                   "--rtsp-config", os.path.join(SANDBOX, "rtsp.json")]
+            if token:
+                cmd += ["--auth-token", token]
+            con_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT)
+            base = f"http://127.0.0.1:{PROXY_PORT}"
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(base + "/api/state", timeout=1) as _r:
+                        _r.read()
+                    break
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.2)
+            else:
+                self.fail("沙盒控制台 20 秒内没起来")
+            yield base
+        finally:
+            for proc in (con_proc, hub_proc):
+                if proc is not None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+
+    # ------------------------------------------------------------------
+    def _audit_rows(self, table: str):
+        """直接读沙盒中枢的 SQLite 审计表。"""
+        import sqlite3
+        db = os.path.join(SANDBOX, "audit.db")
+        conn = sqlite3.connect(db)
+        try:
+            cur = conn.execute(f"SELECT * FROM {table}")
+            cols = [c[0] for c in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    def _post(self, url, body, token=None, timeout=8):
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["X-Gate-Token"] = token
+        req = urllib.request.Request(url, method="POST",
+                                     data=json.dumps(body).encode(),
+                                     headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read().decode("utf-8", "replace")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

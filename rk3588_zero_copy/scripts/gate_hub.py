@@ -45,7 +45,7 @@ from drivers.led_driver import (LedDriver, PLATE_UNKNOWN, build_display,  # noqa
                                 complete_plate)
 from drivers.relay_driver import RelayDriver  # noqa: E402
 from hub_audit import AuditDB  # noqa: E402
-from hub_config import DraftConfig, default_error_log  # noqa: E402
+from hub_config import DraftConfig, default_error_log, normalize_operator  # noqa: E402
 from hub_counter import Counter, today  # noqa: E402
 from hub_inputs import LogTailWatcher, MqttWatcher  # noqa: E402
 from hub_view import render_page  # noqa: E402
@@ -173,10 +173,8 @@ class Hub:
         ch = self.cfg.get(cid)
         if ch is None:
             return {"ok": False, "reason": f"未知通道 {cid}"}
-        # ★ 两个方向不是一个东西:
-        #   ev_direction  —— 事件【声称】的方向, 只用于抬杆联锁的方向匹配判定;
-        #   count_dir     —— 【通道配置】的方向, 计数用它。通道配置才是
-        #                    "这个门是进还是出"的权威来源, 事件不能改写它。
+        # ★ 两个方向不是一个东西: ev_direction 是事件【声称】的方向, 只用于抬杆
+        #   联锁的方向匹配判定; count_dir 是【通道配置】的方向, 计数用它(权威来源)。
         ev_direction = ev.get("direction") or ch.get("direction", "in")
         count_dir = ch.get("direction", "in")
         if count_dir not in ("in", "out"):
@@ -364,7 +362,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, self.hub.handle_event(ev))
         if path == "/api/count/reset":
             b = self._body()
-            r = self.hub.reset_counts(b.get("reason", ""), b.get("operator", "web"))
+            op, oerr = normalize_operator(b.get("operator"))
+            r = ({"ok": False, "reason": oerr} if oerr
+                 else self.hub.reset_counts(b.get("reason", ""), op))
             return self._json(200 if r["ok"] else 400, r)
         return self._json(404, {"error": "not found"})
 

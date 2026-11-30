@@ -24,7 +24,11 @@
          · 热生效字段(地点/方向/计数开关/抬杆开关) -> 点保存立即生效
          · 需重启字段(AI检测/RTSP地址/绊线坐标)   -> 保存成草稿,
            用 render_channels_to_env.py 校验合法性, 提示
-           "已保存草稿配置，如需生效请应用重启 rk-gate"
+           "已保存草稿配置；点击『生成 gate.env.local 配置』写入后，
+            需在板端手动重启 rk-gate 才生效"
+    ★ C13(2026-11-30): 上面这句话以前说"请应用重启 rk-gate" —— 会让人以为
+      点一下按钮就会重启服务。实际 apply() 【只写文件 + 备份】, 不重启任何东西。
+      文案已与真实行为对齐。
  ④ 现场看不到当前相机画面, 没法照着画绊线
      修法: 「刷新实景抓拍」按钮 —— 点一次抓 1 帧 JPEG(不常驻拉流)。
 """
@@ -169,7 +173,7 @@ def _card(ch: dict, cnt: dict) -> str:
 <img class="snap" id="snap-{cid}" alt="{esc(cid)} 实景抓拍" style="display:none">
 <div class="row">
 <button onclick="save('{cid}')">保存</button>
-<button class="ghost" onclick="apply('{cid}')">应用并重启</button>
+<button class="ghost" onclick="apply('{cid}')">生成 gate.env.local 配置</button>
 <button class="warn" onclick="sim('{cid}')">模拟过线</button></div>
 <div class="msg" id="msg-{cid}"></div>
 </div>"""
@@ -259,11 +263,13 @@ async function j(u,o){
   if(t){o.headers['X-Gate-Token']=t;}
   const r=await fetch(u,o);
   let d=null; try{d=await r.json();}catch(e){d=null;}
-  if(!r.ok){
-    if(r.status===401){
-      throw new Error('未授权: 请在页面顶部填入管理口令(改配置/清零需要)');
-    }
-    throw new Error((d&&(d.reason||d.error))||('HTTP '+r.status));
+  if(r.status===401){
+    throw new Error('未授权: 请在页面顶部填入管理口令(改配置/清零需要)');
+  }
+  // ★ C13: 失败要【状态码与响应体】都看 —— 上游有可能用 200 带着 ok:false 回。
+  //   C12 之后反代已经原样透传上游状态码, 这里再补一道"响应体说了算"。
+  if(!r.ok || (d && d.ok===false)){
+    throw new Error((d&&(d.reason||d.error||d.message))||('HTTP '+r.status));
   }
   return d;}
 
@@ -289,17 +295,21 @@ async function save(id){
         rtsp_url:masked?'':rtsp,
         tripwire:{x1:num('twx1-'+id),y1:num('twy1-'+id),
                   x2:num('twx2-'+id),y2:num('twy2-'+id)}})});
-    say(id,'已保存（地点/方向/开关已即时生效）；'+(d.message||'草稿已保存'),'ok');
+    say(id,'已保存（地点/方向/开关已即时生效）；'+(d.message||d.reason||'草稿已保存'),'ok');
   }catch(e){say(id,'保存失败：'+e.message,'err');}
 }
 
 async function apply(id){
-  if(!confirm('将把草稿配置渲染成 gate.env.local 并重启 rk-gate。\\n继续？'))return;
+  // ★ C13: 弹窗文案必须与真实行为一致 ——
+  //   apply() 只【校验 + 写入 gate.env.local + 备份旧文件】, 不会重启任何服务。
+  //   旧文案承诺会自动重启服务, 会让人以为点一下按钮服务就重启了。
+  if(!confirm('将校验并把草稿配置写入 gate.env.local（自动备份旧文件）。\\n'
+            +'注意：本操作【不会自动重启服务】，需在板端手动重启 rk-gate 才生效。\\n继续？'))return;
   try{
     const d=await j(BASE+'/config/apply',{method:'POST',
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({channel_id:id,confirm:true})});
-    say(id,d.message||'已应用','ok');
+    say(id,d.message||d.reason||'已写入 gate.env.local','ok');
   }catch(e){say(id,'应用失败：'+e.message,'err');}
 }
 

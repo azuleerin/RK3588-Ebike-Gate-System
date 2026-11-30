@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import threading
 
@@ -35,7 +36,38 @@ from render_channels_to_env import ConfigError, render, validate
 # 属于"要重启才生效"的字段
 DRAFT_FIELDS = ("rtsp_url", "detect_enabled", "tripwire")
 # 需要重启时提示给用户的那句话(页面与接口共用)
-RESTART_HINT = "已保存草稿配置，如需生效请应用重启 rk-gate"
+# ★ C13(2026-11-30): 这句话以前说"请应用重启 rk-gate" —— 会让人以为点一下
+#   就会重启服务。实际上 apply() 【只写文件】, 不会重启任何东西。
+#   现在改成与真实行为一致: 写文件 + 备份, 重启要人工在板端做。
+RESTART_HINT = ("已保存草稿配置；点击『生成 gate.env.local 配置』写入后，"
+                "需在板端手动重启 rk-gate 才生效")
+
+# ============================================================================
+# C13: 清零操作人(operator)的白名单校验
+# ============================================================================
+# ★ 为什么必须校验:
+#   operator 是从【请求体】里来的。以前谁都能随便填, 于是 reset_audit 里
+#   "这是谁干的"这一栏可以任意伪造 —— 审计表就失去了意义。
+#   现在只认白名单里的名字; 缺省归为 "console"。
+# ★ 允许: 中文、字母、数字、下划线、连字符, 长度 1~32。
+# ★ 拒绝: 换行/控制字符(那会让审计记录变形)、超长串、其它一切标点。
+_OPERATOR_RE = re.compile(r"^[一-鿿A-Za-z0-9_-]{1,32}$")
+DEFAULT_OPERATOR = "console"
+
+
+def normalize_operator(value) -> tuple:
+    """校验清零操作人。返回 (operator, 错误说明); 错误说明非空即非法。"""
+    if value is None:
+        return DEFAULT_OPERATOR, ""
+    if not isinstance(value, str):
+        return "", "operator 必须是字符串"
+    v = value.strip()
+    if not v:
+        return DEFAULT_OPERATOR, ""
+    if not _OPERATOR_RE.match(v):
+        return "", ("operator 不合法: 只允许中文/字母/数字/下划线/连字符, "
+                    "长度 1~32")
+    return v, ""
 
 # 仓库内的生产配置 + 仓库外的外挂配置(覆盖用)
 GATE_ENV_REPO = os.path.join("config", "gate.env")
@@ -224,4 +256,4 @@ class DraftConfig:
                 pass
             return False, f"写文件失败: {e}"
         return True, (f"已写入 {out_path}（原文件备份为 {out_path}.bak）；"
-                      f"请重启 rk-gate 使其生效")
+                      f"★ 不会自动重启服务, 请在板端手动重启 rk-gate 才生效")
