@@ -109,7 +109,8 @@ if [ ! -f "$ENV_LOCAL" ]; then
     echo "    外挂配置不存在, 新建"
     run touch "$ENV_LOCAL"
     run chmod 0600 "$ENV_LOCAL"
-fiif grep -q '^GATE_LOG_DIR=' "$ENV_LOCAL" 2>/dev/null; then
+fi
+if grep -q '^GATE_LOG_DIR=' "$ENV_LOCAL" 2>/dev/null; then
     echo "    已有 GATE_LOG_DIR, 改写"
     run sed -i "s#^GATE_LOG_DIR=.*#GATE_LOG_DIR=$NEW_LOG_DIR#" "$ENV_LOCAL"
 else
@@ -138,8 +139,10 @@ for f in /etc/systemd/system/rk-gate.service \
          /etc/systemd/system/rk-gate-watchdog.service \
          /etc/logrotate.d/rk-gate; do
     if [ -f "$f" ]; then
-        hits=$(grep -c "$NEW_LOG_DIR" "$f" 2>/dev/null || echo 0)
-        old=$(grep -c "/var/log.hdd" "$f" 2>/dev/null || echo 0)
+        # ★ grep -c 在"没匹配"时会【打印 0 并返回 1】, 所以这里必须用 `|| true`
+        #   而不是 `|| echo 0` —— 后者会多出一个 0, 输出变成 "0\n0 处"。
+        hits=$(grep -c "$NEW_LOG_DIR" "$f" 2>/dev/null || true)
+        old=$(grep -c "/var/log.hdd" "$f" 2>/dev/null || true)
         echo "    $f : 新目录 $hits 处 / 旧目录 $old 处"
     fi
 done
