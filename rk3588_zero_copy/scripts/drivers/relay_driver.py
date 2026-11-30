@@ -133,6 +133,9 @@ class RelayDriver:
                  cooldown_sec: float = DEFAULT_COOLDOWN_SEC,
                  command_map=None):
         self.transport_name = transport
+        # ★ B5: 把端口【留成属性】—— 以前只有 transport_name, 现场想确认
+        #   "到底传进来的是哪个串口"都没地方看。
+        self.serial_port = serial_port
         self.pulse_ms = int(pulse_ms)
         self.cooldown_sec = float(cooldown_sec)
         # command_map: {"ch1": {"close": b"\\x01\\x00", "open": b"\\x01\\x01"}, ...}
@@ -245,7 +248,13 @@ def main() -> int:
     ap.add_argument("--direction", default="in")
     ap.add_argument("--pulse-ms", type=int, default=DEFAULT_PULSE_MS)
     ap.add_argument("--cooldown-sec", type=float, default=DEFAULT_COOLDOWN_SEC)
+    # ★ C1: --dry-run 是 --transport dry-run 的别名 —— 本文件头部的用法示例
+    #   写的就是 --dry-run, 以前照抄会直接 exit 2(unrecognized arguments)。
+    ap.add_argument("--dry-run", action="store_true",
+                    help="等价 --transport dry-run(只打日志, 不发字节)")
     args = ap.parse_args()
+    if args.dry_run:
+        args.transport = "dry-run"
 
     d = RelayDriver(transport=args.transport, serial_port=args.serial_port,
                     baud=args.baud, pulse_ms=args.pulse_ms,

@@ -382,6 +382,11 @@ class LedDriver:
                  port: int = 0, serial_port: str = "", baud: int = 9600,
                  timeout: float = DEFAULT_TIMEOUT):
         self.transport_name = transport
+        # ★ B5: 把端口【留成属性】—— 以前只有 transport_name, 现场想确认
+        #   "到底传进来的是哪个串口"都没地方看。
+        self.serial_port = serial_port
+        self.host = host
+        self.port = port
         self.seq = 0
         if transport == "tcp":
             self.t = _TcpTransport(host, port, timeout)
@@ -442,7 +447,13 @@ def main() -> int:
     ap.add_argument("--text", default="测试文本")
     ap.add_argument("--rows", type=int, default=1, help="上屏几行(文本按行切分)")
     ap.add_argument("--speak", action="store_true", help="同时发一条语音")
+    # ★ C1: --dry-run 是 --transport dry-run 的别名 —— 本文件头部的用法示例
+    #   写的就是 --dry-run, 以前照抄会直接 exit 2(unrecognized arguments)。
+    ap.add_argument("--dry-run", action="store_true",
+                    help="等价 --transport dry-run(只打日志, 不发字节)")
     args = ap.parse_args()
+    if args.dry_run:
+        args.transport = "dry-run"
 
     d = LedDriver(transport=args.transport, host=args.host, port=args.port,
                   serial_port=args.serial_port, baud=args.baud)

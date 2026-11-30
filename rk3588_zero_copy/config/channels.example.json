@@ -5,7 +5,10 @@
     "default_plate_prefix": "苏N",
     "daily_reset_time": "00:00:00",
     "relay_pulse_ms": 500,
-    "relay_cooldown_sec": 5.0
+    "relay_cooldown_sec": 5.0,
+    "_comment_ports": "B5: 外设端口。命令行 --led-port/--relay-port 优先, 其次看这里; 都空就是 dry-run(不碰硬件)。",
+    "led_port": "",
+    "relay_port": ""
   },
   "channels": [
     {

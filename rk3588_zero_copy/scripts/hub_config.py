@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 
 from render_channels_to_env import ConfigError, render, validate
@@ -68,6 +69,106 @@ def normalize_operator(value) -> tuple:
         return "", ("operator 不合法: 只允许中文/字母/数字/下划线/连字符, "
                     "长度 1~32")
     return v, ""
+
+
+# ============================================================================
+# B5/C2: 外设(LCD/继电器)参数 —— 命令行 + channels 配置合成
+# ============================================================================
+# ★ B5 修的坑(致命): 以前 gate_hub 建驱动时【只传 transport】, 不传 serial_port ——
+#   live 模式落进 led_driver 的默认 ""(os.open("") 直接失败), 而失败被
+#   静默吞掉 —— 接上真硬件也根本打不开串口, 现场却看不出来。
+#   relay_driver 的默认是 "/dev/ttyUSB0", 于是两个外设还会【抢同一个串口】。
+# ★ C2 修的坑: channels 配置里的 relay_pulse_ms / relay_cooldown_sec
+#   校验了却没人用 —— 实际脉冲/冷却一直是驱动的硬编码默认值。
+# ★ 优先级: 命令行 > channels 配置的 device 节 > 驱动默认值。
+RELAY_PULSE_MS_RANGE = (100, 2000)        # 脉冲宽度(ms)
+RELAY_COOLDOWN_SEC_RANGE = (1.0, 60.0)    # 同车冷却(s)
+
+
+def _clamp(value, lo, hi, default):
+    """把 value 夹到 [lo, hi]; 不是数字就用 default。"""
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def add_driver_args(ap) -> None:
+    """把外设相关的命令行参数挂到 argparse 上(端口/TCP 地址)。
+
+    ★ 放这里而不是 gate_hub.py: gate_hub.py 有 450 行红线, 已经卡满;
+      配置相关的解析集中在本模块, 核心只留一行调用。
+    """
+    ap.add_argument("--led-port", default="", help="LED 屏串口(如 /dev/ttyUSB0)")
+    ap.add_argument("--relay-port", default="", help="抬杆继电器串口(如 /dev/ttyUSB1)")
+    ap.add_argument("--led-tcp", default="", help="LED 走 TCP 时的 host:port")
+
+
+def driver_options(dev: dict, led_port: str = "", relay_port: str = "",
+                   led_tcp: str = "", dry_run: bool = False) -> dict:
+    """算出 LedDriver / RelayDriver 的构造参数。
+
+    ★ device 节可读的键:
+        led_port              —— LED 屏串口(如 /dev/ttyUSB0)
+        relay_port            —— 抬杆继电器串口(如 /dev/ttyUSB1)
+        relay_pulse_ms        —— 继电器脉冲宽度(夹到 100~2000 ms)
+        relay_cooldown_sec    —— 同车冷却(夹到 1.0~60.0 s)
+    ★ led_tcp 形如 "host:port" —— 给了就让 LED 走 TCP, 否则走 RS485 串口。
+    ★ live 模式下端口为空 -> 【明确告警】, 不静默吞掉 os.open("") 的失败。
+    """
+    dev = dev if isinstance(dev, dict) else {}
+
+    def _s(key):
+        v = dev.get(key, "")
+        return v.strip() if isinstance(v, str) else ""
+
+    led_port = (led_port or _s("led_port")).strip()
+    relay_port = (relay_port or _s("relay_port")).strip()
+
+    pulse = int(_clamp(dev.get("relay_pulse_ms"),
+                       *RELAY_PULSE_MS_RANGE, 500))
+    cooldown = float(_clamp(dev.get("relay_cooldown_sec"),
+                            *RELAY_COOLDOWN_SEC_RANGE, 5.0))
+    for key, lo, hi, unit in (("relay_pulse_ms", *RELAY_PULSE_MS_RANGE, "ms"),
+                              ("relay_cooldown_sec", *RELAY_COOLDOWN_SEC_RANGE, "s")):
+        raw = dev.get(key)
+        try:
+            n = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if not (lo <= n <= hi):
+            print(f"[hub] ★ 警告: device.{key}={raw!r} 超出安全范围 "
+                  f"[{lo}, {hi}]{unit}, 已夹到 {_clamp(raw, lo, hi, n)}",
+                  file=sys.stderr)
+
+    led_kw = {"transport": "dry-run" if dry_run else "rs485",
+              "serial_port": led_port}
+    if led_tcp:
+        host, _, port = led_tcp.rpartition(":")
+        led_kw = {"transport": "dry-run" if dry_run else "tcp",
+                  "host": host or "127.0.0.1",
+                  "port": int(port) if port.isdigit() else 0}
+    relay_kw = {"transport": "dry-run" if dry_run else "rs485",
+                "serial_port": relay_port,
+                "pulse_ms": pulse, "cooldown_sec": cooldown}
+
+    if not dry_run:
+        # ★ live 模式: 端口为空就【明确告警】, 别让 os.open("") 静默失败
+        for label, flag, port in (("LED 屏", "--led-port", led_port),
+                                  ("抬杆继电器", "--relay-port", relay_port)):
+            if not port and not (label == "LED 屏" and led_tcp):
+                print(f"[hub] ★ 警告: {label} 没配串口(live 模式) —— 用 {flag} "
+                      f"指定, 或在 channels 配置的 device 节写 "
+                      f"led_port / relay_port。该外设将【无法工作】。",
+                      file=sys.stderr)
+    # ★ 把最终生效的外设参数打出来 —— B5 修的就是"传进去的是哪个串口"
+    #   根本看不见, 现场只能靠猜。
+    print(f"[hub] 外设: LED {led_kw.get('serial_port') or '(未指定)'} "
+          f"[{led_kw['transport']}] · 继电器 {relay_kw['serial_port'] or '(未指定)'} "
+          f"[{relay_kw['transport']}] · 脉冲 {pulse}ms · 冷却 {cooldown}s",
+          flush=True)
+    return {"led": led_kw, "relay": relay_kw}
 
 # 仓库内的生产配置 + 仓库外的外挂配置(覆盖用)
 GATE_ENV_REPO = os.path.join("config", "gate.env")

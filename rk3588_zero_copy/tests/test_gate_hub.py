@@ -1818,5 +1818,163 @@ class TestC4C5CountGateAndDedup(unittest.TestCase):
                 return e.code, e.read().decode("utf-8", "replace")
 
 
+# ===========================================================================
+# B5/C1/C2: 实机串口透传 + dry-run CLI + 脉冲冷却配置接线
+# ===========================================================================
+class TestB5C1C2DriverWiring(unittest.TestCase):
+    """B5: live 模式必须真的把串口传下去; C1: docstring 命令要能跑;
+    C2: JSON 里的脉冲/冷却要真的进到驱动实例。"""
+
+    # ------------------------------------------------------------------
+    # B5: 端口透传
+    # ------------------------------------------------------------------
+    def test_01_ports_pass_through_to_driver_instances(self):
+        """--led-port / --relay-port 必须落到驱动实例的属性上。"""
+        from hub_config import driver_options
+        from drivers.led_driver import LedDriver
+        from drivers.relay_driver import RelayDriver
+
+        o = driver_options({}, "/dev/ttyUSB0", "/dev/ttyUSB1", "", True)
+        led = LedDriver(**o["led"])
+        relay = RelayDriver(**o["relay"])
+        self.assertEqual(led.serial_port, "/dev/ttyUSB0",
+                         "LED 屏串口没透传到位")
+        self.assertEqual(relay.serial_port, "/dev/ttyUSB1",
+                         "继电器串口没透传到位")
+        # 以前两个外设会落进各自的默认端口(LED="" / 继电器="/dev/ttyUSB0"),
+        # 也就是【抢同一个串口】—— 现在不会了
+        self.assertNotEqual(led.serial_port, relay.serial_port)
+
+    def test_02_ports_from_channels_config_device_section(self):
+        """channels 配置的 device 节也能给端口(命令行优先)。"""
+        from hub_config import driver_options
+        dev = {"led_port": "/dev/ttyS1", "relay_port": "/dev/ttyS2"}
+        o = driver_options(dev, "", "", "", True)
+        self.assertEqual(o["led"]["serial_port"], "/dev/ttyS1")
+        self.assertEqual(o["relay"]["serial_port"], "/dev/ttyS2")
+        # 命令行优先于配置
+        o2 = driver_options(dev, "/dev/ttyUSB0", "", "", True)
+        self.assertEqual(o2["led"]["serial_port"], "/dev/ttyUSB0")
+        self.assertEqual(o2["relay"]["serial_port"], "/dev/ttyS2")
+
+    def test_03_live_mode_without_port_warns_loudly(self):
+        """live 模式端口为空 -> 必须明确告警(不能静默吞掉 os.open(""))。"""
+        import io
+        import contextlib
+        from hub_config import driver_options
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            driver_options({}, "", "", "", dry_run=False)
+        err = buf.getvalue()
+        self.assertIn("没配串口", err)
+        self.assertIn("--led-port", err)
+        self.assertIn("--relay-port", err)
+        # dry-run 不该报这个警(不碰硬件)
+        buf2 = io.StringIO()
+        with contextlib.redirect_stderr(buf2):
+            driver_options({}, "", "", "", dry_run=True)
+        self.assertNotIn("没配串口", buf2.getvalue())
+
+    # ------------------------------------------------------------------
+    # C1: docstring 里的示例命令要能逐字照抄
+    # ------------------------------------------------------------------
+    def test_04_driver_docstring_commands_exit_zero(self):
+        """两个驱动 docstring 里的 --dry-run 示例, 照抄必须返回 0。"""
+        cases = [
+            [sys.executable, os.path.join(PROJ, "scripts", "drivers",
+                                          "led_driver.py"),
+             "--dry-run", "--text", "东门 欢迎光临"],
+            [sys.executable, os.path.join(PROJ, "scripts", "drivers",
+                                          "relay_driver.py"),
+             "--dry-run", "--channel", "ch1", "--track", "42",
+             "--direction", "in"],
+        ]
+        for cmd in cases:
+            with self.subTest(cmd=os.path.basename(cmd[1])):
+                r = subprocess.run(cmd, capture_output=True, text=True,
+                                   timeout=30)
+                self.assertEqual(r.returncode, 0,
+                                 f"{' '.join(cmd)} 退出码 {r.returncode}: "
+                                 f"{r.stderr[:200]}")
+
+    # ------------------------------------------------------------------
+    # C2: JSON 的脉冲/冷却要真的进到驱动实例
+    # ------------------------------------------------------------------
+    def test_05_json_pulse_and_cooldown_reach_the_driver(self):
+        """临时 JSON 里 relay_pulse_ms=200 / relay_cooldown_sec=1.5 -> 真生效。"""
+        from hub_config import driver_options
+        from drivers.relay_driver import RelayDriver
+        dev = {"relay_pulse_ms": 200, "relay_cooldown_sec": 1.5}
+        o = driver_options(dev, "", "", "", True)
+        relay = RelayDriver(**o["relay"])
+        self.assertEqual(relay.pulse_ms, 200)
+        self.assertEqual(relay.cooldown_sec, 1.5)
+
+    def test_06_pulse_cooldown_clamped_to_safe_range(self):
+        """超范围的脉冲/冷却要被夹回安全区间(并告警)。"""
+        import io
+        import contextlib
+        from hub_config import driver_options
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            o = driver_options({"relay_pulse_ms": 999999,
+                                "relay_cooldown_sec": 0.001}, "", "", "", True)
+        self.assertEqual(o["relay"]["pulse_ms"], 2000, "脉冲必须夹到上限")
+        self.assertEqual(o["relay"]["cooldown_sec"], 1.0, "冷却必须夹到下限")
+        self.assertIn("超出安全范围", buf.getvalue())
+
+    # ------------------------------------------------------------------
+    # B5 端到端: 命令行 -> 中枢 -> 启动日志里能看到真实端口与脉冲
+    # ------------------------------------------------------------------
+    def test_07_cli_ports_reach_hub_startup_banner(self):
+        """真起一次中枢: --led-port/--relay-port 与 JSON 的脉冲冷却都要生效。"""
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "channels.json")
+            cfg = json.loads(json.dumps(BASE_CFG))
+            cfg["device"]["relay_pulse_ms"] = 200
+            cfg["device"]["relay_cooldown_sec"] = 1.5
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False)
+
+            if _port_busy(PORT):
+                self.fail(f"端口 {PORT} 已被占用 —— 先停掉占用它的进程再跑单测")
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(PROJ, "scripts", "gate_hub.py"),
+                 "--data-dir", td, "--channels", cfg_path,
+                 "--port", str(PORT), "--dry-run", "--no-log-tail",
+                 "--led-port", "/dev/ttyUSB0", "--relay-port", "/dev/ttyUSB1"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                # ★ 必须【非阻塞】地读: 进程还活着, read() 会一直等到 EOF。
+                import select
+                out = ""
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    r, _, _ = select.select([proc.stdout], [], [], 0.3)
+                    if r:
+                        chunk = os.read(proc.stdout.fileno(), 65536)
+                        if chunk:
+                            out += chunk.decode("utf-8", "replace")
+                    if "外设:" in out and "脉冲" in out:
+                        break
+                # 启动横幅里必须能看到真实端口与脉冲/冷却
+                self.assertIn("/dev/ttyUSB0", out, "启动日志里看不到 LED 串口")
+                self.assertIn("/dev/ttyUSB1", out, "启动日志里看不到继电器串口")
+                self.assertIn("脉冲 200ms", out, "JSON 的脉冲没生效")
+                self.assertIn("冷却 1.5s", out, "JSON 的冷却没生效")
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

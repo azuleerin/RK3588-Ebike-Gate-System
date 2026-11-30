@@ -45,7 +45,8 @@ from drivers.led_driver import (LedDriver, PLATE_UNKNOWN, build_display,  # noqa
                                 complete_plate)
 from drivers.relay_driver import RelayDriver  # noqa: E402
 from hub_audit import AuditDB  # noqa: E402
-from hub_config import DraftConfig, default_error_log, normalize_operator  # noqa: E402
+from hub_config import (DraftConfig, add_driver_args, default_error_log,  # noqa: E402
+                       driver_options, normalize_operator)
 from hub_counter import Counter, today  # noqa: E402
 from hub_inputs import LogTailWatcher, MqttWatcher, count_gate  # noqa: E402
 from hub_view import render_page  # noqa: E402
@@ -383,20 +384,18 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--data-dir", default=DEFAULT_DATA_DIR)
     ap.add_argument("--channels", default="")
-    ap.add_argument("--log", default="",
-                    help="日志尾部来源(默认取 GATE_LOG_DIR/rk-gate-error.log)")
+    ap.add_argument("--log", default="", help="日志尾部来源(默认 GATE_LOG_DIR/rk-gate-error.log)")
     ap.add_argument("--mqtt-host", default="")
     ap.add_argument("--mqtt-port", type=int, default=1883)
-    ap.add_argument("--dry-run", action="store_true",
-                    help="外设只打日志不发字节")
+    ap.add_argument("--dry-run", action="store_true", help="外设只打日志不发字节")
     ap.add_argument("--no-log-tail", action="store_true", help="不消费日志尾部")
-    ap.add_argument("--env-out", default=DEFAULT_ENV_OUT,
-                    help="apply 时写哪个 rk_gate 外挂配置(仓库外)")
+    ap.add_argument("--env-out", default=DEFAULT_ENV_OUT, help="apply 时写哪个外挂配置(仓库外)")
+    # ★ B5: 外设端口 —— 命令行优先, 其次取 channels 配置 device 节
+    add_driver_args(ap)
     args = ap.parse_args()
 
     os.makedirs(args.data_dir, exist_ok=True)
-    ch_path = args.channels or os.path.join(os.path.dirname(_HERE),
-                                             "config", "channels.example.json")
+    ch_path = args.channels or os.path.join(os.path.dirname(_HERE), "config", "channels.example.json")
     try:
         with open(ch_path, "r", encoding="utf-8") as f:
             base = json.load(f)
@@ -412,8 +411,10 @@ def main() -> int:
         # 跨天启动: 补写 daily_summary(昨日那一行) 与 reset_audit —— 用归零前的真实计数
         db.archive_startup_rollover(counter.rolled_snapshot or {})
 
-    led = LedDriver(transport="dry-run" if args.dry_run else "rs485")
-    relay = RelayDriver(transport="dry-run" if args.dry_run else "rs485")
+    # ★ B5/C2: 外设参数(串口/脉冲/冷却)由 hub_config 统一算好再注入
+    dopts = driver_options(cfg.device(), args.led_port, args.relay_port, args.led_tcp, args.dry_run)
+    led = LedDriver(**dopts["led"])
+    relay = RelayDriver(**dopts["relay"])
     hub = Hub(cfg, counter, db, led, relay, draft)
     hub.env_out = args.env_out
     hub.dry_run = bool(args.dry_run)
