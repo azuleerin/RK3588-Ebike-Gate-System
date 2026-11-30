@@ -1,0 +1,59 @@
+[Unit]
+Description=RK3588 网页控制台 (Phase 2: 只读看板 + 4 路配置入口)
+Documentation=file:///home/seeed/rk_deploy/rk3588_zero_copy/docs/WEB_CONSOLE.md
+After=network-online.target
+Wants=network-online.target
+# ★ 代理要把 /hub/api/* 转发给中枢, 所以中枢得在; 但中枢起不来时,
+#   控制台自己的只读看板(生产状态/告警/健康检查)仍然有用 ——
+#   所以是 Wants 不是 Requires。
+After=rk-gate-hub.service
+Wants=rk-gate-hub.service
+
+# 启动频率限制: 5 分钟内失败 10 次 -> 停在 failed 不再重试
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=seeed
+Group=seeed
+WorkingDirectory=/home/seeed/rk_deploy/rk3588_zero_copy
+
+# ★ 状态目录同样避开 /var/log(zram) 与 /var/log.hdd(ramlog 镜像区)两棵树。
+#   控制台的日志落在镜像区里, 会被 armbian-ramlog 的 rsync 覆盖 ——
+#   那正是 P-9 假重启的机制, 不该再往里加新的受害者。
+StateDirectory=rk-gate/web-console
+StateDirectoryMode=0750
+
+# ★ 强制读【仓库外】的 chmod 600 口令文件:
+#   控制台默认监听 0.0.0.0(LAN 可达), 而 C6 的规则是
+#   "没配到口令 + 监听非回环 => 所有写操作一律 401"。
+#   所以这个文件【必须存在】, 控制台才会进 token 模式;
+#   路径显式钉死, 免得因为找不到口令而整台落进 deny 模式却没人知道
+#   为什么按钮点不动。口令本身绝不进命令行/环境变量/仓库。
+Environment=GATE_CONSOLE_TOKEN_FILE=/home/seeed/.config/rk-gate/console.token
+# ★ 板端默认不拉视频: OpenCV 拉流会占 CPU, 而且生产上画面从
+#   中枢的"实景抓拍"按钮按需抓一帧就够。改成 0 可以开预览。
+Environment=GATE_CONSOLE_NO_VIDEO=1
+
+ExecStart=/home/seeed/rk_deploy/rk3588_zero_copy/scripts/start_web_console_service.sh
+
+Restart=on-failure
+RestartSec=5
+
+# ★ 日志由启动脚本自己重定向进 /var/lib/rk-gate/web-console/console.log
+#   (理由同 rk-gate-hub.service: append: 的文件打开时机早于 ExecStart,
+#    交给脚本自己开才确定)。
+SyslogIdentifier=rk-web-console
+
+LimitCORE=0
+NoNewPrivileges=true
+PrivateTmp=true
+
+# cgroup 内存上限: 控制台只做"读状态 + 代理 + 拉一次 RTSP 帧", 256M 够用
+MemoryHigh=192M
+MemoryMax=256M
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target
