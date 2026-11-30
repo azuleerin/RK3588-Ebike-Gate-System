@@ -1384,6 +1384,14 @@ class Handler(BaseHTTPRequestHandler):
         ★ 中枢只听 127.0.0.1, 所以远端浏览器必须经由本控制台代理过去;
           直接 302 跳 127.0.0.1 会跳到【浏览器自己】的 localhost, 访问不到。
         ★ 中枢没起来时返回 502 + 一句人话, 不抛栈。
+
+        ★★ C12(2026-11-30): 状态码必须【原样透传】, 不能一律写死 200。
+           旧版在这里 `self._send(200, payload, ctype)` —— 于是中枢自己回的
+           400 / 404 / 500 / 502 / 504 全被伪装成 200, 浏览器侧的
+           `if(!r.ok) throw` 永远不触发, 页面把"失败"显示成"成功"
+           (config/apply 被拒、路径不存在, 页面全都显示"已保存")。
+           现在: 正常响应透传 resp.status; HTTPError 透传 e.code 与响应体;
+           连不上/超时明确回 502。
         """
         import urllib.error
         import urllib.request
@@ -1394,15 +1402,25 @@ class Handler(BaseHTTPRequestHandler):
             with urllib.request.urlopen(req, timeout=HUB_PROXY_TIMEOUT) as r:
                 payload = r.read()
                 ctype = r.headers.get("Content-Type", "application/json")
+                status = r.status
         except urllib.error.HTTPError as e:
+            # ★ 上游自己回了 4xx/5xx —— 原样透传状态码、响应体与 Content-Type
             payload = e.read()
             ctype = e.headers.get("Content-Type", "application/json")
+            status = e.code
+        except (urllib.error.URLError, TimeoutError) as e:
+            # ★ 上游连不上 / 超时 —— 网关错误(URLError 是 HTTPError 的父类,
+            #   所以 HTTPError 那条分支必须在它前面)
+            self._send(502, json.dumps(
+                {"ok": False, "error": f"业务中枢未响应({HUB_BASE}): {e}"},
+                ensure_ascii=False).encode())
+            return
         except Exception as e:  # noqa: BLE001
             self._send(502, json.dumps(
                 {"ok": False, "error": f"业务中枢未响应({HUB_BASE}): {e}"},
                 ensure_ascii=False).encode())
             return
-        self._send(200, payload, ctype)
+        self._send(status, payload, ctype)
 
     # -------------------------------------------------------------- GET
     def do_GET(self):

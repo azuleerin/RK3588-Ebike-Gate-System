@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -1098,7 +1099,17 @@ class TestC6ConsoleAuth(unittest.TestCase):
 
             code, body = self._post(pbase + "/hub/api/config/apply", {},
                                     token=self.TOKEN)
-            self.assertEqual(code, 200, f"口令对必须放行, 实得 {code}: {body}")
+            # ★ C12 之后这个断言必须改:
+            #   ① 中枢的 /api/config/apply 要求 confirm=true(gate_hub.py:354),
+            #      缺了就回 400;
+            #   ② 沙盒中枢是 --dry-run 起的, 写生产配置一律拒绝, 也回 400。
+            #   ⇒ 中枢【一定】回 400。C12 之前这个 400 被反代吞成 200,
+            #   所以老用例"断言 200"其实是在断言一件【假】事。
+            #   现在断言的重点变成: 请求【确实到了中枢】(回的是中枢自己的 400,
+            #   不是控制台的 401 —— 401 意味着口令没通过, 请求根本没出控制台)。
+            self.assertNotEqual(code, 401,
+                                f"口令对就不该是 401, 实得 {code}: {body}")
+            self.assertIn("confirm", body)
 
             # ---- ④ 只读接口不带口令照常 200(看板基本使用不受影响) ----
             for path in ("/api/state", "/hub/api/status", "/hub/api/records"):
@@ -1136,6 +1147,148 @@ class TestC6ConsoleAuth(unittest.TestCase):
         req = urllib.request.Request(url, method="POST",
                                      data=json.dumps(body).encode(),
                                      headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read().decode("utf-8", "replace")
+
+
+# ===========================================================================
+# C12 修复: 反代必须原样透传上游状态码
+# ===========================================================================
+class TestC12ProxyStatusPassthrough(unittest.TestCase):
+    """C12(2026-11-30): web_console 的 /hub/api/* 反代不能吞掉上游状态码。
+
+    ★ 旧版在 web_console.py 的 _proxy_hub 里一律 `self._send(200, payload, ctype)`
+      —— 上游自己回的 400 / 404 / 500 / 502 / 504 全被伪装成 200。
+      后果: 浏览器侧 `if(!r.ok) throw` 永远不触发, 页面把"失败"显示成"成功"
+      (config/apply 被拒、路由不存在, 页面全都显示"已保存")。
+    """
+
+    # ------------------------------------------------------------------
+    @contextlib.contextmanager
+    def _stack(self, with_hub: bool):
+        """起沙盒中枢(可选) + 控制台, 退出时全部杀净。"""
+        for p in (PORT, PROXY_PORT):
+            if _port_busy(p):
+                self.fail(f"端口 {p} 已被占用 —— 先停掉占用它的进程再跑单测")
+        hub_proc = None
+        con_proc = None
+        try:
+            if with_hub:
+                hub_proc = subprocess.Popen(
+                    [sys.executable, os.path.join(PROJ, "scripts", "gate_hub.py"),
+                     "--data-dir", SANDBOX, "--port", str(PORT), "--dry-run",
+                     "--no-log-tail"], stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT)
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    try:
+                        with urllib.request.urlopen(
+                                f"http://127.0.0.1:{PORT}/api/status", timeout=1) as _r:
+                            _r.read()
+                        break
+                    except Exception:  # noqa: BLE001
+                        time.sleep(0.2)
+                else:
+                    self.fail("沙盒中枢 15 秒内没起来")
+            # ★ --bind 127.0.0.1 且不配口令 => C6 的 "open" 模式(写操作放行),
+            #   本组用例只关心状态码, 不引入令牌变量。
+            con_proc = subprocess.Popen(
+                [sys.executable, os.path.join(PROJ, "scripts", "web_console.py"),
+                 "--http-port", str(PROXY_PORT), "--bind", "127.0.0.1",
+                 "--rtsp-config", os.path.join(SANDBOX, "rtsp.json")],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            base = f"http://127.0.0.1:{PROXY_PORT}"
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(base + "/api/state", timeout=1) as _r:
+                        _r.read()
+                    break
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.2)
+            else:
+                self.fail("沙盒控制台 20 秒内没起来")
+            yield base
+        finally:
+            for proc in (con_proc, hub_proc):
+                if proc is not None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+
+    # ------------------------------------------------------------------
+    def test_01_upstream_404_is_passthrough(self):
+        """上游没有这个路由 -> 浏览器侧必须收到 404, 不是 200。"""
+        with self._stack(with_hub=True) as base:
+            # 对照: 正常的读接口仍然是 200(别把好的也改坏)
+            code, body = self._get(base + "/hub/api/status")
+            self.assertEqual(code, 200, f"/hub/api/status 应仍 200, 实得 {code}")
+            self.assertIn("channels", body)
+
+            code, body = self._get(base + "/hub/api/does_not_exist")
+            self.assertEqual(code, 404,
+                             f"上游 404 必须透传, 实得 {code}: {body}")
+            self.assertIn("not found", body)
+
+    # ------------------------------------------------------------------
+    def test_02_upstream_400_is_passthrough(self):
+        """上游写接口被拒 -> 浏览器侧必须收到 400, 不是 200。"""
+        with self._stack(with_hub=True) as base:
+            # ① 越界参数: tripwire.y2 超出 0..16384 -> 中枢校验拒绝
+            code, body = self._post(base + "/hub/api/channels/ch1/draft",
+                                    {"tripwire": {"x1": 700, "y1": 880,
+                                                  "x2": 1200, "y2": 99999}})
+            self.assertEqual(code, 400,
+                             f"越界参数必须回 400, 实得 {code}: {body}")
+            self.assertIn("超出范围", body)
+
+            # ② 非法 JSON -> 中枢解析成空 body -> 清零接口因缺备注被拒
+            code, body = self._post_raw(base + "/hub/api/count/reset",
+                                        b"{not json")
+            self.assertEqual(code, 400,
+                             f"非法 JSON 必须回 400, 实得 {code}: {body}")
+            self.assertIn("备注", body)
+
+    # ------------------------------------------------------------------
+    def test_03_upstream_down_is_502(self):
+        """上游没起来 -> 必须回 502(网关错误), 不是 200 也不是 500。"""
+        # ★ 502 的前提就是"上游连不上" —— 端口必须【空着】
+        if _port_busy(PORT):
+            self.fail(f"端口 {PORT} 被占着 —— 上游还活着, 测不出 502")
+        with self._stack(with_hub=False) as base:
+            code, body = self._get(base + "/hub/api/state")
+            self.assertEqual(code, 502,
+                             f"上游不可达必须回 502, 实得 {code}: {body}")
+            self.assertIn("业务中枢未响应", body)
+
+    # ------------------------------------------------------------------
+    def _get(self, url, timeout=8):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                return r.status, r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read().decode("utf-8", "replace")
+
+    def _post(self, url, body, timeout=8):
+        return self._post_raw(url, json.dumps(body).encode(), timeout=timeout)
+
+    def _post_raw(self, url, raw: bytes, timeout=8):
+        req = urllib.request.Request(url, method="POST", data=raw,
+                                     headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status, r.read().decode("utf-8", "replace")
