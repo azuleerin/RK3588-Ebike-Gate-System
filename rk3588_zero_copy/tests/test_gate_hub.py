@@ -1686,6 +1686,13 @@ class TestC4C5CountGateAndDedup(unittest.TestCase):
             self.assertIn("suppressed_invalid_plate", rec.get("reason", ""))
             self.assertEqual(self._totals(base)["in"], before,
                              "★ 计数不许增加")
+            # ★ v2.7.1: 无效车牌【也不许抬杆】(与日志入口语义一致) ——
+            #   垃圾车牌说明这一帧根本不是车, 抬杆就是把门白开一次。
+            self.assertFalse(rec.get("relay_ok"),
+                             "★ 无效车牌必须既不计数也不抬杆")
+            # 继电器【根本没被叫醒】: 连脉冲都没发出来
+            self.assertEqual(self._relay_stats(base)["triggered"], 0,
+                             "★ 无效车牌不许触发任何一次继电器脉冲")
 
             # ② 其它垃圾单字/标点也一样
             for bad in ("品", "Ca", "K", "。", "大"):
@@ -1695,9 +1702,13 @@ class TestC4C5CountGateAndDedup(unittest.TestCase):
                 rec = json.loads(body)
                 self.assertFalse(rec.get("counted"),
                                  f"车牌 {bad!r} 必须拒计")
+                self.assertFalse(rec.get("relay_ok"),
+                                 f"车牌 {bad!r} 必须不抬杆")
                 self.assertIn("suppressed_invalid_plate", rec.get("reason", ""))
             self.assertEqual(self._totals(base)["in"], before,
                              "★ 全部拒计, 计数一个字都不能动")
+            self.assertEqual(self._relay_stats(base)["triggered"], 0,
+                             "★ 全部拒抬, 继电器一次都不许动")
 
             # ③ 合法车牌 -> 照常计数
             code, body = self._post(base + "/api/simulate/pass",
@@ -1706,6 +1717,10 @@ class TestC4C5CountGateAndDedup(unittest.TestCase):
             rec = json.loads(body)
             self.assertTrue(rec.get("counted"), "合法车牌必须照常计数")
             self.assertEqual(self._totals(base)["in"], before + 1)
+            # ★ 反过来也成立: 合法车牌【照常抬杆】(跳过逻辑不许误伤正常路径)
+            self.assertTrue(rec.get("relay_ok"), "合法车牌必须照常抬杆")
+            self.assertEqual(self._relay_stats(base)["triggered"], 1,
+                             "★ 合法车牌必须触发一次继电器脉冲")
 
     def test_02_simulate_without_plate_counts(self):
         """纯测过线(没传车牌)照常计数 —— 车牌闸不能把"没车牌"也拒了。"""
@@ -1806,6 +1821,10 @@ class TestC4C5CountGateAndDedup(unittest.TestCase):
     def _totals(self, base):
         with urllib.request.urlopen(base + "/api/status", timeout=5) as r:
             return json.loads(r.read().decode())["totals"]
+
+    def _relay_stats(self, base):
+        with urllib.request.urlopen(base + "/api/status", timeout=5) as r:
+            return json.loads(r.read().decode())["relay_stats"]
 
     def _post(self, url, body, timeout=8):
         req = urllib.request.Request(url, method="POST",

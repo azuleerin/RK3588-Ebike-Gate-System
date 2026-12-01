@@ -86,6 +86,12 @@ SOURCE_TRIPWIRE = "tripwire"      # 权威物理过线(来自 [Tripwire] 日志�
 SOURCE_PLATE_LOG = "plate_log"    # 来自 [车牌] 日志行
 SOURCE_SIMULATE = "simulate"      # 来自 /api/simulate/pass
 
+# ★ 拒计原因常量 —— gate_hub.py 据此决定要不要【连继电器一起跳过】。
+#   写成常量而不是裸字符串: 核心层与输入层必须用同一个值, 两边各写一份
+#   字面量早晚会漂移(而且漂移了还是静默的 —— 只是联锁失效而已)。
+REASON_INVALID_PLATE = "suppressed_invalid_plate"
+REASON_COUNT_DISABLED = "count_enabled=false"
+
 
 def count_gate(ch: dict, ev: dict) -> tuple:
     """这个事件该不该计数。返回 (是否计数, 原因)。
@@ -102,14 +108,18 @@ def count_gate(ch: dict, ev: dict) -> tuple:
         ③ 通道 count_enabled=false 永远优先。
     ★ 拒计不等于拒收: 事件照样进 pass_events 审计, 只是 count=false,
       这样"为什么没计数"在审计表里查得到。
+    ★★ v2.7.1: 拒计(车牌不合法)还意味着【不抬杆】——
+       垃圾车牌说明这一帧根本不是车, 抬杆就是把门白开一次。
+       日志入口本来就不会为噪声抬杆(噪声连事件都产生不了),
+       模拟入口以前却会 —— 现在两边语义一致(见 gate_hub.py 的 handle_event)。
     """
     if not ch.get("count_enabled", True):
-        return False, "count_enabled=false"
+        return False, REASON_COUNT_DISABLED
     source = ev.get("source") or SOURCE_SIMULATE
     plate = str(ev.get("plate") or "").strip()
     if source != SOURCE_TRIPWIRE and plate:
         if not is_valid_plate(clean_plate(plate)):
-            return False, "suppressed_invalid_plate"
+            return False, REASON_INVALID_PLATE
     return True, ""
 
 
