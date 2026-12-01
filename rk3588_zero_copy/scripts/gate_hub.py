@@ -46,7 +46,8 @@ from hub_audit import AuditDB  # noqa: E402
 from hub_config import (DraftConfig, add_driver_args, default_error_log,  # noqa: E402
                        driver_options, normalize_operator)
 from hub_counter import Counter, today  # noqa: E402
-from hub_inputs import LogTailWatcher, MqttWatcher, count_gate  # noqa: E402
+from hub_inputs import (LogTailWatcher, MqttWatcher,  # noqa: E402
+                        REASON_INVALID_PLATE, count_gate)
 from hub_preview import (capture_channel, handle_preview_request,  # noqa: E402
                          query_param)
 from hub_view import render_page  # noqa: E402
@@ -201,7 +202,14 @@ class Hub:
         except Exception as e:  # noqa: BLE001
             print(f"[hub] LED 上屏失败: {e}", file=sys.stderr)
 
-        r = self.relay.trigger(cid, track_id, ev_direction, ch)
+        # ★ v2.7.1: 无效车牌 -> 【既不计数也不抬杆】(与日志入口语义一致)。
+        #   垃圾车牌("。" 这类)说明这一帧根本不是车, 抬杆就是把门白开一次;
+        #   日志入口本来也不会为噪声抬杆(噪声连事件都产生不了), 模拟入口
+        #   以前却会 —— 现在两边一致。
+        if reason == REASON_INVALID_PLATE:
+            r = {"ok": False, "reason": reason, "pulse_ms": 0}
+        else:
+            r = self.relay.trigger(cid, track_id, ev_direction, ch)
         with self.lock:
             self.last_relay = {"ts": now_iso(), "channel_id": cid,
                                "ok": r["ok"], "reason": r["reason"]}
