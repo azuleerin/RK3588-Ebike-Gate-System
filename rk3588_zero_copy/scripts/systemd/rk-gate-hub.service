@@ -62,9 +62,21 @@ NoNewPrivileges=true
 PrivateTmp=true
 
 # cgroup 内存上限: 中枢只做"读日志尾部 + 写 SQLite + 起 HTTP",
-# 稳态几十 MB, 256M 已经很宽松。
-MemoryHigh=192M
-MemoryMax=256M
+# 稳态几十 MB。
+# ★ 2026-12-01(C15) 上调: 预览功能会在中枢【下面】拉起常驻的 OpenCV
+#   抓帧 worker(scripts/snap_rtsp_frame.py --worker), 它要解 1080p H.264,
+#   实测 RSS 约 130 MB(见下表)。原来的 192M/256M 是"中枢只有自己"时定的,
+#   加上 worker 之后:
+#       中枢本体        43 MB
+#       1 个 worker   131 MB   (现网 4 路共用一个源 -> 只有 1 个)
+#       合计          174 MB
+#   174 MB 已经贴着原来的 MemoryHigh=192M 了 -> 会触发 cgroup 回收/节流。
+#   这里抬到 288M/384M: 装 2 个 worker(305 MB)也还在 MemoryMax 之内。
+#   ★ 上限只是【天花板】不是预留 —— 平时不用预览时中枢仍然只占 43 MB。
+#   ★ 另外 hub_preview.py 里对常驻 worker 数量做了硬上限(MAX_WORKERS=2),
+#     所以无论配置里有多少个不同的源地址, 内存都不会失控到 OOM。
+MemoryHigh=288M
+MemoryMax=384M
 MemorySwapMax=0
 
 [Install]

@@ -2572,6 +2572,40 @@ class TestC15PreviewOverlayAndThrottle(unittest.TestCase):
                           "label": "ch1", "boxes": []})
         self.assertEqual(pool.stats()["workers"], 1)
 
+    def test_03f_worker_count_is_capped(self):
+        """常驻 worker 数量有硬上限 —— 不能因为配置里源地址多就把内存撑爆。
+
+        ★ 背景: 每个 worker 是带 OpenCV 的进程, 实测 RSS 约 130 MB,
+          中枢本身 43 MB, 两者在同一个 cgroup 里(rk-gate-hub.service
+          的 MemoryMax=384M)。通道配置允许每路一个不同的 RTSP 地址,
+          4 个不同地址 = 563 MB -> 整个中枢被 OOM 杀掉(看板一起没)。
+        ★ 所以超上限时必须变成"这一路预览不出来"(503), 而不是把中枢拖死。
+        """
+        import hub_preview
+
+        workers = {}
+        pool = self._pool(_FakeClock(), workers)
+        hub, _c, _d, _r = make_hub(SANDBOX)
+        cfg = hub.cfg.base
+        urls = ["rtsp://a/live", "rtsp://b/live", "rtsp://c/live"]
+        for i, u in enumerate(urls):
+            cfg["channels"][i]["rtsp_url"] = u
+        old_pool = hub_preview.POOL
+        hub_preview.POOL = pool
+        try:
+            codes = []
+            for i in range(len(urls)):
+                code, _p = hub_preview.handle_preview_request(
+                    hub, f"ch{i+1}", "")
+                codes.append(code)
+            self.assertEqual(len(workers), hub_preview.MAX_WORKERS,
+                             f"worker 数应被夹在 {hub_preview.MAX_WORKERS}")
+            self.assertEqual(codes[-1], 503,
+                             "超上限的那一路必须回 503, 不能把中枢拖死")
+            self.assertEqual(codes[0], 200)
+        finally:
+            hub_preview.POOL = old_pool
+
     def test_03e_fps_ceiling_is_5(self):
         """节流间隔下限 = 200ms(5 FPS), 再快也不允许。"""
         import hub_preview

@@ -59,6 +59,19 @@ WORKER_IDLE_SECONDS = 20.0     # worker 空闲多久自己退出(放掉 RTSP 连
 BOX_MAX_AGE = 2.0              # 检测框最多算"新"几秒(超了就不画, 免得画个假的)
 SNAP_TIMEOUT = 25.0             # 单次请求的上限(秒)
 
+# ★ 同时存在的常驻 worker 数量上限。
+#   为什么要有: 每个 worker 都是一个带 OpenCV/FFmpeg 的进程, 实测 RSS 约
+#   130 MB(解 1080p H.264)。中枢本身 43 MB, 两者都在【同一个 cgroup】里
+#   (rk-gate-hub.service 的 MemoryMax=384M)。
+#   现网 4 路共用同一个源地址 -> 只有 1 个 worker -> 174 MB, 很宽裕。
+#   但通道配置允许每路一个不同的 RTSP 地址(界面里每路都能改地址),
+#   4 个不同地址就是 4 个 worker = 43 + 4*130 = 563 MB -> 超过 MemoryMax,
+#   【整个中枢会被 OOM 杀掉】(看板和配置界面一起没了)。
+#   所以这里给 worker 数量设硬上限: 超了就返回 503 + 一句人话,
+#   预览这一路不显示, 但中枢活得好好的 —— 预览是锦上添花, 不能反过来
+#   把中枢拖死。
+MAX_WORKERS = 2
+
 
 # ---------------------------------------------------------------------------
 # 小工具
@@ -247,10 +260,16 @@ class WorkerPool:
         self._rendered = {}    # (url, 签名) -> {"jpeg":..., "ts":...}
 
     # ---- 内部 ----
-    def _state(self, url: str) -> dict:
+    def _state(self, url: str):
+        """取这个源的 worker 状态; 新建时受 MAX_WORKERS 限制。
+
+        返回 None = 已经到上限了, 不给再开新的(见 MAX_WORKERS 的说明)。
+        """
         with self._lock:
             st = self._states.get(url)
             if st is None:
+                if len(self._states) >= MAX_WORKERS:
+                    return None
                 st = {"worker": self.worker_factory(url), "lock": threading.Lock(),
                       "last_read": 0.0, "used": self.clock()}
                 self._states[url] = st
@@ -290,6 +309,9 @@ class WorkerPool:
                 return ent["jpeg"], "", True
 
         st = self._state(url)
+        if st is None:
+            return b"", (f"常驻抓帧 worker 已达上限({MAX_WORKERS} 个) —— "
+                         f"请让多路共用同一个源地址"), False
         with st["lock"]:
             # 单飞: 同一源上同时来的请求, 只有第一个会真的重新抓帧
             now = self.clock()
