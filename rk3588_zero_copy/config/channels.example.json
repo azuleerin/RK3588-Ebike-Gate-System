@@ -1,0 +1,64 @@
+{
+  "_comment": "Phase 2 业务中枢的 4 路配置契约(示例/脱敏版)。真实文件放仓库外, 渲染成 gate.env.local 供 rk_gate 使用。",
+  "_comment_preview_url": "C16(2026-12-01) 起 preview_url 的契约: 【站内相对路径】/hub/api/preview/<ch_id>.jpg —— 4 路低帧率预览统一由中枢 18080 提供(/api/preview/<ch_id>.jpg), 经控制台反代暴露成 /hub/api/preview/<ch_id>.jpg(控制台剥掉 /hub 前缀再转给中枢)。旧的 http://127.0.0.1:8080/preview/chN 指向一个从来不存在的端点。允许写空串 = 这一路不出预览。",
+  "device": {
+    "sn": "RK3588-GATE-01",
+    "default_plate_prefix": "苏N",
+    "daily_reset_time": "00:00:00",
+    "relay_pulse_ms": 500,
+    "relay_cooldown_sec": 5.0,
+    "_comment_ports": "B5: 外设端口。命令行 --led-port/--relay-port 优先, 其次看这里; 都空就是 dry-run(不碰硬件)。",
+    "led_port": "",
+    "relay_port": ""
+  },
+  "channels": [
+    {
+      "id": "ch1",
+      "location": "东门入口",
+      "rtsp_url": "rtsp://127.0.0.1:8555/live",
+      "preview_url": "/hub/api/preview/ch1.jpg",
+      "mode": "near",
+      "direction": "in",
+      "detect_enabled": true,
+      "count_enabled": true,
+      "barrier_enabled": true,
+      "tripwire": {"x1": 700, "y1": 880, "x2": 1200, "y2": 880}
+    },
+    {
+      "id": "ch2",
+      "location": "东门出口",
+      "rtsp_url": "rtsp://127.0.0.1:8555/live",
+      "preview_url": "/hub/api/preview/ch2.jpg",
+      "mode": "near",
+      "direction": "out",
+      "detect_enabled": true,
+      "count_enabled": true,
+      "barrier_enabled": true,
+      "tripwire": {"x1": 700, "y1": 880, "x2": 1200, "y2": 880}
+    },
+    {
+      "id": "ch3",
+      "location": "西门入口",
+      "rtsp_url": "rtsp://127.0.0.1:8555/live",
+      "preview_url": "/hub/api/preview/ch3.jpg",
+      "mode": "near",
+      "direction": "in",
+      "detect_enabled": true,
+      "count_enabled": true,
+      "barrier_enabled": false,
+      "tripwire": {"x1": 700, "y1": 880, "x2": 1200, "y2": 880}
+    },
+    {
+      "id": "ch4",
+      "location": "西门出口",
+      "rtsp_url": "rtsp://127.0.0.1:8555/live",
+      "preview_url": "/hub/api/preview/ch4.jpg",
+      "mode": "high",
+      "direction": "out",
+      "detect_enabled": true,
+      "count_enabled": true,
+      "barrier_enabled": true,
+      "tripwire": {"x1": 900, "y1": 1000, "x2": 2600, "y2": 1000}
+    }
+  ]
+}

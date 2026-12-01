@@ -44,8 +44,12 @@ RestartSec=3
 #   重启后 4 路自然重新连上中继。不必在这里再加一条耦合。
 
 # 日志落文件(本板 journald 是 Storage=volatile, 重启即丢)
-StandardOutput=append:/var/log.hdd/rk-gate-fanout.log
-StandardError=append:/var/log.hdd/rk-gate-fanout.log
+# ★ 路径写 /var/log/ 是【故意的】: install_gate_service.sh 用 logpath_render.sh
+#   把 "/var/log/" 前缀替换成实际日志目录(GATE_LOG_DIR)。
+#   之前这里写死了 /var/log.hdd/ —— 渲染规则匹配不到, 于是中继的日志
+#   永远落在 ramlog 的镜像目录里, 逃不掉 P-9 那套"被 rsync 覆盖"的坑。
+StandardOutput=append:/var/log/rk-gate-fanout.log
+StandardError=append:/var/log/rk-gate-fanout.log
 SyslogIdentifier=rk-gate-fanout
 
 # 不产生 core 文件

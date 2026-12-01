@@ -33,9 +33,14 @@
 #     ② 【网页上现填】: 打开控制台 -> 顶上"视频源"卡片 -> 填地址 -> 测试连接 -> 应用
 #   网页上填的地址会存到 logs/console_stack/rtsp.json, 下次启动自动带上。
 #
-# ★ 视频源默认用【本地回放】(rtsp://127.0.0.1:8554/camera1):
-#   scripts/rtsp_replay_server.py 把本地视频当成相机推出来 —— 没有相机、
-#   相机换网段了、或者要做演示/验收时, 都能真的出画面。
+# ★ 视频源默认用【本机中继】(rtsp://127.0.0.1:8555/live):
+#   scripts/rtsp_fanout_server.py 监听 127.0.0.1:8555, 生产 4 路就拉它。
+#   ★ C16(2026-12-01): 旧默认是 rtsp://127.0.0.1:8554/camera1 —— 那是
+#     MP4 回放时代的地址, 现网早就没有人监听了(回放服务器不常驻),
+#     拿它当默认值 = 默认指向一个死地址。
+#   离线回放服务器(scripts/rtsp_replay_server.py, 端口 8554)仍然是
+#   【独立工具】, 没有被删也没有被改 —— 要用它就显式点名:
+#     --rtsp rtsp://127.0.0.1:8554/camera1
 #   换成真相机: --rtsp rtsp://192.168.8.200:8557/h264 --no-replay
 # ============================================================================
 set -u
@@ -60,6 +65,11 @@ RTSP="${RTSP:-}"
 ACTION="start"
 REPLAY=1                                    # 起本地 RTSP 回放服务器(当相机用)
 REPLAY_VIDEO="${REPLAY_VIDEO:-/home/seeed/testvideo3.mp4}"
+# ★ 回放服务器【自己的】监听端口, 与"默认视频源"是两件事:
+#   它属于离线回放工具(scripts/rtsp_replay_server.py), 那个文件的默认值
+#   也必须是 8554 —— 回放服务器默认把视频挂在 8554/camera1, 两边对不上
+#   就等于回放服务器起来但没人能连上。
+#   C16 只把【默认视频源】换成 8555/live, 这个端口原样保留, 不误伤离线回放。
 REPLAY_PORT="${REPLAY_PORT:-8554}"
 
 while [ $# -gt 0 ]; do
@@ -87,7 +97,7 @@ mkdir -p "$RUN"
 # ★ 生效顺序: 命令行/环境变量 > 【上次在网页上手填的】> 默认地址
 #   网页上手填的地址存在 $RUN/rtsp.json(控制台自己写的), 所以下次起控制台
 #   不用再填一遍 —— 换网段后换一次相机 IP 就行, 不用改代码。
-DEFAULT_RTSP="rtsp://127.0.0.1:8554/camera1"
+DEFAULT_RTSP="rtsp://127.0.0.1:8555/live"
 if [ -z "$RTSP" ] && [ -f "$RUN/rtsp.json" ]; then
     RTSP="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('url',''))" \
             "$RUN/rtsp.json" 2>/dev/null)"
@@ -193,6 +203,9 @@ fi
 # ★ 把本地视频当"摄像头"推出来(rtsp://127.0.0.1:8554/camera1):
 #   没有相机、或者相机换网段了, 控制台照样能出画面, 也能演示"断线重连"。
 #   不要了就加 --no-replay。
+#   ★ C16: 控制台的【默认视频源】已经是 8555/live 了, 这个回放服务器
+#     属于"想用就点名"的离线工具 —— 起起来了就把它的地址打出来, 免得
+#     以为默认源就是它。
 if [ "$REPLAY" = "1" ]; then
     if [ ! -f "$REPLAY_VIDEO" ]; then
         echo "⚠️  回放视频 $REPLAY_VIDEO 不存在, 跳过回放服务器"
@@ -213,6 +226,9 @@ if [ "$REPLAY" = "1" ]; then
                 > "$RUN/replay.log" 2>&1 < /dev/null &
             echo $! > "$(pid_file replay)"
         fi
+        # ★ C16: 把回放地址打出来 —— 默认视频源已经不是它了(是 8555/live),
+        #   不打出来会以为"默认源 = 回放源", 用的时候却发现地址对不上。
+        echo "  回放地址(要用就点名): rtsp://127.0.0.1:$REPLAY_PORT/camera1"
     fi
 fi
 

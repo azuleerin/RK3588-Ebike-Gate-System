@@ -147,13 +147,31 @@ _check_one() {   # $1=仓库模板  $2=/etc 里的文件  $3=显示名
     diff "$render_tmp/rendered" "$2" 2>/dev/null | head -8 | sed 's/^/       /'
 }
 
-for u in rk-gate.service rk-gate-watchdog.service rk-collect-crash.service; do
+for u in rk-gate.service rk-gate-watchdog.service rk-collect-crash.service \
+         rk-gate-fanout.service; do
     _check_one "$PROJ/scripts/systemd/$u" "/etc/systemd/system/$u" "$u"
 done
+# ★ drop-in 也要比对(2026-11-27 补): 中继的依赖关系就写在这份 drop-in 里,
+#   它要是没装或者装错了, 板子重启后 4 路真实 RTSP 就自己拉不起来了 ——
+#   而这类漂移原来【看不见】(仓库里有模板, 但没有任何东西比对它)。
+_check_one "$PROJ/scripts/systemd/rk-gate.service.d/10-fanout.conf" \
+    "/etc/systemd/system/rk-gate.service.d/10-fanout.conf" "10-fanout.conf drop-in"
 _check_one "$PROJ/scripts/logrotate/rk-gate" "/etc/logrotate.d/rk-gate" "logrotate 规则"
 
+# ★ 中继必须开机自启, 且 rk-gate 必须声明对它的依赖
+for u in rk-gate-fanout.service rk-gate.service; do
+    if [ "$(systemctl is-enabled "$u" 2>/dev/null)" != "enabled" ]; then
+        all_match=0
+        info "$u: 没有开机自启 (is-enabled=$(systemctl is-enabled "$u" 2>/dev/null))"
+    fi
+done
+if ! systemctl show rk-gate.service -p After 2>/dev/null | grep -q rk-gate-fanout; then
+    all_match=0
+    info "rk-gate.service: 没有 After=rk-gate-fanout.service (中继与业务的顺序没了)"
+fi
+
 if [ "$all_match" = "1" ]; then
-    ok "4 个文件与仓库渲染结果逐字节一致" "GATE_LOG_DIR=$LOG_DIR"
+    ok "unit / drop-in / logrotate 与仓库渲染结果逐字节一致" "GATE_LOG_DIR=$LOG_DIR"
 else
     no "unit 与仓库一致" "GATE_LOG_DIR=$LOG_DIR"
 fi
@@ -272,9 +290,14 @@ echo
 echo "【12】卸载/重装闭环(零残留)"
 u_out=$("$PROJ/scripts/install_gate_service.sh" --uninstall 2>&1)
 leftover=0
-for u in rk-gate.service rk-gate-watchdog.service rk-collect-crash.service; do
+for u in rk-gate.service rk-gate-watchdog.service rk-collect-crash.service \
+         rk-gate-fanout.service; do
     [ -f "/etc/systemd/system/$u" ] && { leftover=1; info "$u 还在"; }
 done
+# ★ drop-in 目录也要检查(2026-11-27 补) —— 卸载后残留的 drop-in 优先级
+#   高于我们装的 unit, 会一直生效。
+[ -d "/etc/systemd/system/rk-gate.service.d" ] && {
+    leftover=1; info "rk-gate.service.d/ 还在"; }
 [ -f "/etc/logrotate.d/rk-gate" ] && { leftover=1; info "logrotate 还在"; }
 [ -f "/etc/rk-gate/systemd_managed" ] && { leftover=1; info "托管标记还在"; }
 if [ "$leftover" = "0" ]; then

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hmac
 import json
 import os
 import queue
@@ -221,11 +222,18 @@ LOCK = threading.RLock()
 #   页面只显示一句"视频源连接失败", 现场根本不知道是地址错了还是相机没开机。
 #   所以这个地址必须能【现场手填 + 立刻测通不通 + 自动重连】, 而不是改代码重编译。
 
-DEFAULT_RTSP = "rtsp://127.0.0.1:8554/camera1"   # 默认视频源: 板子上的本地回放服务
-#   (scripts/rtsp_replay_server.py 把本地视频当摄像头推出来 —— 没相机也能演示/验收)
+DEFAULT_RTSP = "rtsp://127.0.0.1:8555/live"   # 默认视频源: 板子上的本地中继
+#   (scripts/rtsp_fanout_server.py, 只听 127.0.0.1:8555 —— 生产 4 路就拉它)
+# ★ C16(2026-12-01): 旧默认是 "rtsp://127.0.0.1:8554/camera1", 那是
+#   MP4 回放时代的地址, 现网早就不用了 —— rk_gate 4 路连的是 8555/live,
+#   8554 上现在【什么也没有】(回放服务器不常驻)。留着它做默认值, 后果是:
+#     · 控制台一启动就去探一个没人监听的端口 -> 永远 unreachable;
+#     · 页面上的"视频源"默认是个死地址, 现场以为配置坏了。
+#   离线演示用的回放服务器(scripts/rtsp_replay_server.py)仍然是独立工具,
+#   它的默认端口 8554 保持不变 —— 见该文件顶部说明。
 # 真相机地址现场填进输入框即可, 页面上有快捷按钮:
 CAMERA_PRESETS = [
-    ("本地回放(演示用)", "rtsp://127.0.0.1:8554/camera1"),
+    ("本机中继(生产)", "rtsp://127.0.0.1:8555/live"),
     ("真实相机", "rtsp://192.168.8.200:8557/h264"),
 ]
 PROBE_TIMEOUT = 1.5      # 连通性测试的 TCP 握手超时(秒)—— 要"立刻"出红字, 不能等几十秒
@@ -325,15 +333,31 @@ def probe_rtsp(url: str, timeout: float = PROBE_TIMEOUT) -> dict:
         sock.settimeout(timeout)
         sock.sendall((f"OPTIONS {url} RTSP/1.0\r\nCSeq: 1\r\n"
                       f"User-Agent: rk3588-console/1.0\r\n\r\n").encode())
+        reset_err = ""
         try:
             resp = sock.recv(256)
         except socket.timeout:
             resp = b""
+        except OSError as e:
+            # ★ 对端【硬断】连接(收到 OPTIONS 就 RST)时 recv 抛的是
+            #   ConnectionResetError —— 它是 OSError 的子类, 不是 socket.timeout。
+            #   以前这里只接 socket.timeout, 异常会直接抛出去, 有两个后果:
+            #     ① main() 里的首次探测没有 try 保护 -> 整个控制台起不来,
+            #        systemd 反复重启(现场表现为"服务起不来", 根因却是
+            #        某个端口把连接 RESET 了);
+            #     ② RtspSource._run() 里 15 秒重探的那一次 -> 后台线程直接死,
+            #        从此再也不重连(画面永远停在"连接中")。
+            #   这两处都属于"对端行为", 不该让控制台自己崩。
+            resp = b""
+            reset_err = f"{type(e).__name__}: {e}"
         if resp.startswith(b"RTSP/"):
             res["rtsp_ok"] = True
             res["ok"] = True
             res["error"] = ""
             res["detail"] = resp.split(b"\r\n")[0].decode("utf-8", "replace")
+        elif reset_err:
+            res["error"] = "端口通，但对端中断了连接"
+            res["detail"] = reset_err
         elif not resp:
             res["error"] = "端口通，但 RTSP 无响应"
             res["detail"] = ("TCP 握手成功, 但 OPTIONS 没回包 —— "
@@ -487,6 +511,8 @@ class RtspSource:
       · connecting  : 正在打开流
       · streaming   : 正在出画面(帧在更新)
       · reconnecting: 流断了/假死了, 正在重连(退避中)
+      · unreachable : TCP 探不通(2026-11-27 加)—— 不去反复重连, 安静等着
+                      用户改地址; 免得终端被重连日志刷爆
       · failed      : 地址不合法之类, 重试也没用
     """
 
@@ -601,11 +627,32 @@ class RtspSource:
 
     def _run(self) -> None:
         backoff_i = 0
+        last_err = ""
+        last_err_ts = 0.0
         while not self._stop.is_set():
             url = self.get_url()
             if not url:
                 self._set_state("idle")
                 self._changed.wait(0.5)
+                self._changed.clear()
+                continue
+            # ★★ 2026-11-27: 连不上就别去反复敲 OpenCV 的门。
+            #   当时现场那条链路早就不是 8554 了(那是 MP4 回放时代的地址),
+            #   而 DEFAULT_RTSP 还指着它 —— 于是控制台一启动就在后台线程里
+            #   死循环重连, 终端一直刷 "[web] 视频源 ... 断开"。
+            #   改成: 先做一次【TCP 探测】(复用 probe_rtsp), 连不上就
+            #   进入 unreachable 状态并安静地等 —— 等用户改地址, 或等 15 秒
+            #   再探一次。既不刷屏, 也不影响页面其它功能。
+            # ★ C16(2026-12-01): DEFAULT_RTSP 已改成现网中继 8555/live,
+            #   上面那段"默认值指着死地址"的成因已经消失; 15 秒重探的行为
+            #   本身保留 —— 现场相机重启后仍要能自动恢复。
+            probe = probe_rtsp(url, timeout=PROBE_TIMEOUT)
+            if not probe.get("tcp_ok"):
+                detail = probe.get("detail") or probe.get("error") or "连不上"
+                self._set_state("unreachable",
+                                f"{probe.get('host')}:{probe.get('port')} "
+                                f"不可达({detail})")
+                self._changed.wait(15)
                 self._changed.clear()
                 continue
             pull = None
@@ -664,7 +711,13 @@ class RtspSource:
                 # 连上过又断了 -> 快速重试; 一直没连上 -> 慢速, 别刷爆日志
                 seq = RECONNECT_BACKOFF if was_connected else RECONNECT_BACKOFF_COLD
                 wait = seq[min(backoff_i, len(seq) - 1)]
-                print(f"[web] 视频源 {url} 断开: {msg}; {wait:.0f} 秒后重连", flush=True)
+                # ★ 同一句错误不要反复刷屏: 只有【错误内容变了】或【隔了 60 秒】
+                #   才打一行(2026-11-27 加 —— 现场终端被刷爆过)。
+                now = time.time()
+                if msg != last_err or (now - last_err_ts) >= 60:
+                    print(f"[web] 视频源 {url} 断开: {msg}; {wait:.0f} 秒后重连",
+                          flush=True)
+                    last_err, last_err_ts = msg, now
                 backoff_i += 1
                 self._changed.wait(wait)
                 self._changed.clear()
@@ -919,8 +972,14 @@ def read_gate_env(path: str) -> dict:
     ★ 为什么不用 shell 的 source: 配置文件是被"读"的数据。
       source 会执行里面的一切 —— 万一将来有人在里面写了一行命令,
       一个只读接口就能在生产机上执行它。
-    ★ 线上 gate.env 被 systemd EnvironmentFile= 和 run_gate_service.sh 读两遍,
-      所以按约定【不含 export】; 这里仍然兼容 export 前缀, 防止有人加了之后静默读不到。
+    ★ C0(2026-11-30): 解析规则与 scripts/gate_env_local.sh 的【字面量解析器】
+      逐条对齐 —— 两侧必须一致:
+        · 空行、# 开头的行 —— 跳过
+        · 【export 开头的行 —— 跳过】("export " 是 shell 里的独立语句,
+          不属于任何值; 写端也从不生成它。旧版这里把 export 前缀剥掉再取值,
+          与 shell 侧的新解析器行为不一致, 现已统一)
+        · KEY=VALUE 按【第一个】= 切分, 值两端空白剥掉
+        · 值两侧【成对】的引号("..." 或 '...')剥掉
     """
     out: dict = {}
     if not path:
@@ -932,7 +991,7 @@ def read_gate_env(path: str) -> dict:
                 if not line or line.startswith("#"):
                     continue
                 if line.startswith("export "):
-                    line = line[7:].lstrip()
+                    continue
                 if "=" not in line:
                     continue
                 key, _, val = line.partition("=")
@@ -953,6 +1012,23 @@ def gate_log_dir(env: dict) -> str:
     """
     d = (env.get("GATE_LOG_DIR") or "").strip()
     return d or GATE_LOG_DIR_FALLBACK
+
+
+def gate_env_with_local(path: str, local_path: str = "") -> dict:
+    """config/gate.env + 仓库外的 gate.env.local 合并。
+
+    ★ 为什么要合并: 2026-11-27(P-9)把业务日志目录迁到了
+      /var/lib/rk-gate/logs, 而 config/gate.env 是【Git 跟踪的禁改文件】,
+      覆盖值只能放在仓库外的 gate.env.local 里(与 RTSP 凭据同一个机制)。
+      合并顺序: 先读仓库内的, 再用外挂的同名键覆盖(与 scripts/gate_env_local.sh
+      的行为一致)。
+    """
+    env = read_gate_env(path)
+    if not local_path:
+        local_path = os.environ.get(
+            "GATE_ENV_LOCAL", "/home/seeed/.config/rk-gate/gate.env.local")
+    env.update(read_gate_env(local_path))
+    return env
 
 
 # ---------------------------------------------------------------------------
@@ -1055,7 +1131,7 @@ def parse_gate_state() -> dict:
         "updated_at": ...
       }
     """
-    env = read_gate_env(GATE_ENV_FILE)
+    env = gate_env_with_local(GATE_ENV_FILE)
     log_dir = gate_log_dir(env)
     err_log = os.path.join(log_dir, "rk-gate-error.log")
     alert_log = os.path.join(log_dir, "rk-gate-alerts.log")
@@ -1254,6 +1330,13 @@ def gate_health_snapshot() -> dict:
 # HTTP 服务
 # ===========================================================================
 
+# ★ Phase 2 业务中枢(gate_hub.py)的地址。
+#   中枢只监听 127.0.0.1(不直接对外), 由本控制台【反向代理】出去,
+#   这样远端浏览器也能用同一套控制台看到 4 路配置视图。
+HUB_BASE = "http://127.0.0.1:18080"
+HUB_PROXY_TIMEOUT = 5.0
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "RKConsole/1.0"
     client: MqttClient = None       # type: ignore[assignment]
@@ -1263,6 +1346,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+    def _query(self) -> str:
+        """原始请求里的查询串(含前导 '?'), 没有就空串。"""
+        if "?" not in self.path:
+            return ""
+        return "?" + self.path.split("?", 1)[1]
 
     def _send(self, code: int, body, ctype="application/json; charset=utf-8"):
         if isinstance(body, str):
@@ -1277,6 +1366,88 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    # -------------------------------------------------- C6 鉴权
+    def _presented_token(self) -> str:
+        """从请求头里取访问口令。
+
+        ★ 两种带法都认: 自定义头 X-Gate-Token, 或标准的 Authorization: Bearer。
+        """
+        tok = (self.headers.get("X-Gate-Token") or "").strip()
+        if not tok:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                tok = auth[7:].strip()
+        return tok
+
+    def _authorized(self, method: str, path: str) -> bool:
+        """写操作的口令校验。
+
+        ★ 放行返回 True; 不放行时【已经回了 401】, 返回 False。
+        ★ 只读接口一律放行 —— 看板的日常使用不受影响。
+        """
+        if not is_write_method(method) or not is_sensitive_path(path):
+            return True
+        if AUTH_MODE == "open":
+            return True
+        if AUTH_MODE == "deny":
+            # ★ 没配口令 + 又不是本机回环 => 一律拒绝。
+            #   提示语在启动时打印(见 main()), 这里只回标准的 401 JSON。
+            self._send(401, json.dumps({"ok": False, "error": "unauthorized"}))
+            return False
+        # "token": 恒定时间比对, 防时序侧信道
+        given = self._presented_token()
+        ok = bool(given) and hmac.compare_digest(
+            given.encode("utf-8"), AUTH_TOKEN.encode("utf-8"))
+        if not ok:
+            self._send(401, json.dumps({"ok": False, "error": "unauthorized"}))
+            return False
+        return True
+
+    # -------------------------------------------------- Phase 2 中枢代理
+    def _proxy_hub(self, method: str, subpath: str, body: bytes = b"") -> None:
+        """把请求转发给 127.0.0.1:18080 的业务中枢。
+
+        ★ 中枢只听 127.0.0.1, 所以远端浏览器必须经由本控制台代理过去;
+          直接 302 跳 127.0.0.1 会跳到【浏览器自己】的 localhost, 访问不到。
+        ★ 中枢没起来时返回 502 + 一句人话, 不抛栈。
+
+        ★★ C12(2026-11-30): 状态码必须【原样透传】, 不能一律写死 200。
+           旧版在这里 `self._send(200, payload, ctype)` —— 于是中枢自己回的
+           400 / 404 / 500 / 502 / 504 全被伪装成 200, 浏览器侧的
+           `if(!r.ok) throw` 永远不触发, 页面把"失败"显示成"成功"
+           (config/apply 被拒、路径不存在, 页面全都显示"已保存")。
+           现在: 正常响应透传 resp.status; HTTPError 透传 e.code 与响应体;
+           连不上/超时明确回 502。
+        """
+        import urllib.error
+        import urllib.request
+        url = HUB_BASE + subpath
+        req = urllib.request.Request(url, data=body or None, method=method,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=HUB_PROXY_TIMEOUT) as r:
+                payload = r.read()
+                ctype = r.headers.get("Content-Type", "application/json")
+                status = r.status
+        except urllib.error.HTTPError as e:
+            # ★ 上游自己回了 4xx/5xx —— 原样透传状态码、响应体与 Content-Type
+            payload = e.read()
+            ctype = e.headers.get("Content-Type", "application/json")
+            status = e.code
+        except (urllib.error.URLError, TimeoutError) as e:
+            # ★ 上游连不上 / 超时 —— 网关错误(URLError 是 HTTPError 的父类,
+            #   所以 HTTPError 那条分支必须在它前面)
+            self._send(502, json.dumps(
+                {"ok": False, "error": f"业务中枢未响应({HUB_BASE}): {e}"},
+                ensure_ascii=False).encode())
+            return
+        except Exception as e:  # noqa: BLE001
+            self._send(502, json.dumps(
+                {"ok": False, "error": f"业务中枢未响应({HUB_BASE}): {e}"},
+                ensure_ascii=False).encode())
+            return
+        self._send(status, payload, ctype)
+
     # -------------------------------------------------------------- GET
     def do_GET(self):
         # ★ 路由只看【路径部分】, 查询串要剥掉。
@@ -1287,6 +1458,18 @@ class Handler(BaseHTTPRequestHandler):
             # 页面里的默认地址由后端注入 —— 换网段只改后端一个常量
             self._send(200, PAGE.replace("__DEFAULT_RTSP__", DEFAULT_RTSP),
                        "text/html; charset=utf-8")
+        elif path == "/hub" or path == "/hub/" or path == "/hub/index.html":
+            # ★ Phase 2: 4 路业务中枢的页面(经代理出去)
+            #   "/hub/" 也认 —— 现场有人手动在地址栏加个斜杠是很常见的,
+            #   404 一次就会让人以为功能坏了。
+            self._proxy_hub("GET", "/")
+            return
+        elif path.startswith("/hub/api/"):
+            # ★ 查询串要【一起转发】: 之前只转了路径部分, 于是
+            #   /hub/api/snapshot.jpg?ch=ch1 的 ?ch=ch1 在反代这一层就被丢了,
+            #   中枢收到的是没有通道号的请求 -> "未知通道"。
+            self._proxy_hub("GET", path[len("/hub"):] + self._query())
+            return
         elif path == "/api/state":
             with LOCK:
                 s = {
@@ -1440,6 +1623,14 @@ class Handler(BaseHTTPRequestHandler):
     # -------------------------------------------------------------- POST
     def do_POST(self):
         path = self.path.split("?", 1)[0].split("#", 1)[0]
+        # ★ C6: 写操作先过口令校验(不放行时已经回了 401)
+        if not self._authorized("POST", path):
+            return
+        if path.startswith("/hub/api/"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            self._proxy_hub("POST", path[len("/hub"):], raw)
+            return
         if path in ("/api/rtsp", "/api/rtsp/test"):
             self._handle_rtsp(path)
             return
@@ -1512,6 +1703,32 @@ class Handler(BaseHTTPRequestHandler):
                                "error": "" if ok else self.client.last_error},
                               ensure_ascii=False))
 
+    # -------------------------------------------------------------- PUT / DELETE
+    # ★ C6: 这两个方法之前没实现, BaseHTTPRequestHandler 会回 501。
+    #   现在补上, 并且【同样过口令校验】—— 免得以后有人加了个 PUT 写接口
+    #   却忘了鉴权(那正是本次要堵的洞)。
+    def do_PUT(self):
+        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        if not self._authorized("PUT", path):
+            return
+        if path.startswith("/hub/api/"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            self._proxy_hub("PUT", path[len("/hub"):], raw)
+            return
+        self._send(404, json.dumps({"error": "not found"}))
+
+    def do_DELETE(self):
+        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        if not self._authorized("DELETE", path):
+            return
+        if path.startswith("/hub/api/"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            self._proxy_hub("DELETE", path[len("/hub"):], raw)
+            return
+        self._send(404, json.dumps({"error": "not found"}))
+
 
 # ===========================================================================
 # 前端页面
@@ -1539,6 +1756,11 @@ PAGE = r"""<!DOCTYPE html>
   .dot.off{background:var(--bad)}
   .meta{color:var(--dim);font-size:12px}
   .meta b{color:var(--fg);font-weight:600}
+  /* ---- C6: 管理口令输入框 ---- */
+  .metatok{display:flex;align-items:center;gap:6px;margin-left:auto}
+  .metatok input{background:#0f141b;border:1px solid var(--line);border-radius:6px;
+                 color:var(--fg);padding:4px 8px;font-size:12px;width:170px}
+  .metatok .vtab{margin-top:0;padding:3px 8px;font-size:11.5px}
   main{padding:16px 22px;display:flex;flex-direction:column;gap:14px}
   .row{display:grid;gap:14px}
   .row.ctrl{grid-template-columns:minmax(430px,1fr) minmax(430px,1.2fr)}
@@ -1724,10 +1946,18 @@ PAGE = r"""<!DOCTYPE html>
   <span class="meta">设备 <b id="sn">-</b></span>
   <span class="meta">Broker <b id="broker">-</b></span>
   <span class="meta">更新 <b id="upd">-</b></span>
+  <!-- ★ C6: 管理口令(只存 sessionStorage, 关掉标签页即失效) -->
+  <span class="metatok">
+    <input id="tok" type="password" placeholder="管理口令(写操作需要)" autocomplete="off">
+    <button class="vtab" onclick="saveTok()">记住</button>
+    <button class="vtab" onclick="clearTok()">清除</button>
+  </span>
   <span class="vtabs" id="viewtabs">
     <button class="vtab prod" id="tab-prod">生产监控(rk_gate 只读)</button>
     <button class="vtab" id="tab-demo">演示调试(rk_zero_copy)</button>
   </span>
+  <!-- ★ Phase 2: 4 路业务中枢配置视图(反向代理到 127.0.0.1:18080) -->
+  <a class="vtab" href="/hub" target="_blank" style="text-decoration:none">4 路配置(业务中枢)</a>
 </header>
 
 <main>
@@ -1744,12 +1974,13 @@ PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="srcrow" style="margin-top:8px">
           <span class="meta">快捷填入:</span>
-          <button class="presetbtn" data-url="rtsp://127.0.0.1:8554/camera1">本地回放</button>
+          <button class="presetbtn" data-url="rtsp://127.0.0.1:8555/live">本机中继</button>
           <button class="presetbtn" data-url="rtsp://192.168.8.200:8557/h264">真实相机</button>
         </div>
         <div class="srchint">
-          <b>手动填入 RTSP 地址</b>(默认是板子上的本地回放服务,
-          <code>scripts/rtsp_replay_server.py</code> 把本地视频当摄像头推出来)——
+          <b>手动填入 RTSP 地址</b>(默认是板子上的本地中继
+          <code>scripts/rtsp_fanout_server.py</code>, 监听 <code>127.0.0.1:8555/live</code>,
+          生产 4 路就拉它)——
           换真相机或路由器换网段时, 在这里填最新地址:
           先点【测试连接】, <b>1.5 秒</b>内就知道通不通
           (不通直接红字"IP 或端口不可达"), 通了再点【应用】。
@@ -1954,6 +2185,37 @@ PAGE = r"""<!DOCTYPE html>
 <script>
 "use strict";
 // =====================================================================
+// C6: 管理口令 —— 只放 sessionStorage(关掉标签页就没了),
+//   不进 URL、不写进源码、也不落到服务器上。
+//   写操作(/api/control /api/stress /api/rtsp)由后端校验 X-Gate-Token;
+//   只读接口一律不需要, 看板照常可用。
+// =====================================================================
+const TOK_KEY='gate_console_token';
+function getTok(){try{return sessionStorage.getItem(TOK_KEY)||'';}catch(e){return '';}}
+function setTok(v){try{ if(v){sessionStorage.setItem(TOK_KEY,v);}
+                       else {sessionStorage.removeItem(TOK_KEY);} }catch(e){}}
+function saveTok(){
+  const e=document.getElementById('tok');
+  setTok(e?(e.value||'').trim():'');
+  toast(e&&(e.value||'').trim() ? '管理口令已记住(本次会话有效)' : '管理口令已清除');
+}
+function clearTok(){
+  setTok(''); const e=document.getElementById('tok'); if(e){e.value='';}
+  toast('管理口令已清除');
+}
+function tokHeaders(h){
+  const t=getTok();
+  const o=Object.assign({}, h||{});
+  if(t){o['X-Gate-Token']=t;}
+  return o;
+}
+// 写操作统一的 401 提示 —— 用户看到的是"要去填口令", 不是"HTTP 401"
+function authErr(r){
+  if(r.status===401) return '未授权: 请在页面顶部填入管理口令(写操作需要)';
+  return null;
+}
+(function(){const e=document.getElementById('tok'); if(e){e.value=getTok();}})();
+// =====================================================================
 // 迷你图表(纯 canvas, 不引任何 CDN —— 现场 PC 经常没有外网)
 // =====================================================================
 function niceMax(v){
@@ -2134,9 +2396,10 @@ async function sendControl(key, value){
   try{
     const r = await fetch("/api/control", {
       method:"POST",
-      headers:{"Content-Type":"application/json"},
+      headers:tokHeaders({"Content-Type":"application/json"}),
       body:JSON.stringify(body)
     });
+    if(authErr(r)){ rollback(key, authErr(r)); return; }
     const j = await r.json();
     if(!j.ok){
       rollback(key, "下发失败, 已回滚: " + (j.error||"未知错误"));
@@ -2169,9 +2432,10 @@ $("btn-stress").addEventListener("click", async ()=>{
   try{
     const r = await fetch("/api/stress", {
       method:"POST",
-      headers:{"Content-Type":"application/json"},
+      headers:tokHeaders({"Content-Type":"application/json"}),
       body:JSON.stringify({on: !stressOn})
     });
+    if(authErr(r)){ toast(authErr(r), true); return; }
     const j = await r.json();
     if(!j.ok){
       toast("压测指令下发失败: "+(j.error||"未知错误"), true);
@@ -2230,9 +2494,10 @@ $("btn-rtsp-test").addEventListener("click", async ()=>{
   try{
     const r = await fetch("/api/rtsp/test", {
       method:"POST",
-      headers:{"Content-Type":"application/json"},
+      headers:tokHeaders({"Content-Type":"application/json"}),
       body:JSON.stringify({url:url})
     });
+    if(authErr(r)){ setSrcMsg("❌ "+authErr(r), "bad"); toast(authErr(r), true); return; }
     const j = await r.json();
     if(j.ok){
       setSrcMsg("✅ 连通 — " + j.host + ":" + j.port +
@@ -2260,9 +2525,10 @@ $("btn-rtsp-apply").addEventListener("click", async ()=>{
   try{
     const r = await fetch("/api/rtsp", {
       method:"POST",
-      headers:{"Content-Type":"application/json"},
+      headers:tokHeaders({"Content-Type":"application/json"}),
       body:JSON.stringify({url:url})
     });
+    if(authErr(r)){ setSrcMsg("❌ "+authErr(r), "bad"); toast(authErr(r), true); return; }
     const j = await r.json();
     if(!j.ok){
       setSrcMsg("❌ " + (j.error||"地址不合法"), "bad");
@@ -2308,6 +2574,11 @@ function renderRtsp(rs){
     ovSub = rs.url || "";          // 详细原因在下面那行"已重连 N 次"里, 这里只放地址
   }else if(rs.state === "failed"){
     txt = "不可达"; cls = "bad"; ovTxt = "视频源不可达"; ovSub = rs.url || "";
+  }else if(rs.state === "unreachable"){
+    // ★ 2026-11-27 新增: TCP 探不通 -> 不去反复重连, 安静等着。
+    //   页面上要说清楚"是没连上, 不是坏了", 别让人以为程序挂了。
+    txt = "地址不可达"; cls = "bad"; ovTxt = "视频源地址不可达（已停止自动重连）";
+    ovSub = rs.last_error || rs.url || "";
   }
   st.textContent = txt;
   st.className = "srcstate " + cls;
@@ -2318,7 +2589,8 @@ function renderRtsp(rs){
     ov.classList.add("hide");
   }else{
     ov.classList.remove("hide");
-    ov.classList.toggle("bad", rs.state === "reconnecting" || rs.state === "failed");
+    ov.classList.toggle("bad", rs.state === "reconnecting" || rs.state === "failed"
+      || rs.state === "unreachable");
     ov.innerHTML = "<span>" + ovTxt + "</span>" +
         (ovSub ? ("<small>" + ovSub + "</small>") : "");
   }
@@ -2647,8 +2919,120 @@ tick();
 
 
 # ===========================================================================
+# C6 鉴权: 写操作的管理口令
+# ===========================================================================
+# ★ 要解决的问题:
+#   控制台默认监听 0.0.0.0:8080(--bind 的默认值), 而 /hub/api/* 的写操作
+#   代理、/api/control、/api/rtsp、/api/stress 【零鉴权】——
+#   同网段任意主机都能改配置、清零计数、触发抬杆模拟。
+#
+# ★ 策略(只保护【写】, 只读看板照常可用):
+#   访问令牌来源(优先级从高到低):
+#     1) 命令行 --auth-token <token>
+#     2) 环境变量 GATE_CONSOLE_TOKEN
+#     3) 本地文件 /home/seeed/.config/rk-gate/console.token (chmod 600)
+#   一个都没配到时:
+#     · 监听本机回环(127.0.0.1) —— 放行(反正只有本机能访问)
+#     · 监听其它地址             —— 【拒绝所有写操作】(401)并打印设置提示
+#   配到令牌时: 写操作必须带 X-Gate-Token 或 Authorization: Bearer <token>,
+#   用 hmac.compare_digest 做恒定时间比对(防时序侧信道)。
+#
+# ★ 为什么只锁写操作:
+#   看板的只读接口(/、/api/state、/api/gate_state、/hub/api/status …)
+#   是现场最常用的东西, 锁了就没法用。真正有破坏性的是写操作。
+DEFAULT_TOKEN_FILE = "/home/seeed/.config/rk-gate/console.token"
+
+# 鉴权状态(由 main() 填; 模块级是为了让 Handler 能直接读)
+AUTH_TOKEN = ""          # 配好的访问令牌(空 = 没配到)
+AUTH_MODE = "open"       # "open"=放行 | "token"=要口令 | "deny"=一律拒绝
+AUTH_SOURCE = "未配置"
+
+# 需要口令保护的路径(且只对【写方法】生效)
+SENSITIVE_PATHS = ("/api/control", "/api/rtsp", "/api/rtsp/test", "/api/stress")
+WRITE_METHODS = ("POST", "PUT", "DELETE", "PATCH")
+
+
+def bind_is_loopback(bind: str) -> bool:
+    """监听地址是不是本机回环(只有本机能访问)。"""
+    return (bind or "").strip() in ("127.0.0.1", "::1", "localhost")
+
+
+def load_auth_token(cli_token: str = "", token_file: str = "") -> tuple:
+    """按优先级取访问口令。返回 (token, 来源说明)。
+
+    ★ 口令文件必须在仓库外、权限 600 —— 它等价于密码, 不能进 Git。
+    """
+    if cli_token and cli_token.strip():
+        return cli_token.strip(), "--auth-token"
+    env = (os.environ.get("GATE_CONSOLE_TOKEN") or "").strip()
+    if env:
+        return env, "环境变量 GATE_CONSOLE_TOKEN"
+    path = token_file or DEFAULT_TOKEN_FILE
+    tok = ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+    except OSError:
+        tok = ""
+    if tok:
+        return tok, f"文件 {path}"
+    return "", "未配置"
+
+
+def is_write_method(method: str) -> bool:
+    """这个 HTTP 方法算不算"写"。"""
+    return (method or "").upper() in WRITE_METHODS
+
+
+def is_sensitive_path(path: str) -> bool:
+    """这个路径上的写操作要不要口令。"""
+    if path.startswith("/hub/api/"):
+        return True
+    return path in SENSITIVE_PATHS
+
+
+# ===========================================================================
 # 入口
 # ===========================================================================
+
+
+def setup_video_source(no_video: bool, rtsp_url: str, persist: bool = False) -> None:
+    """按 --no-video 决定要不要拉视频流(生产默认就是不要)。
+
+    ★ 为什么单独抽成函数(2026-12-01, C16):
+      这段是"生产默认不拉流"这条承诺的【唯一实现点】, 以前它埋在 main() 里,
+      想验证"控制台起来后一个 TCP 包都不发"就只能真起一个进程 ——
+      而真起进程会连 MQTT、跑 gate_health.sh、往生产 rtsp.json 落盘。
+      抽出来之后, 单测可以在【进程内】直接调用它, 零副作用。
+
+    ★ no_video=True 时的承诺: 【零 TCP 建连 + 没有后台拉流线程】。
+      做法不是"不调 start()"(靠缺席来保证, 太脆), 而是 stop() 置位
+      _stop 事件 —— 那个线程就算被别处的代码 start() 起来也会立刻退出,
+      于是"不连"是【性质】而不是【巧合】。
+      (rk-web-console.service 的生产默认就是 --no-video:
+       OpenCV 拉流占 CPU, 画面由中枢的"实景抓拍"按需抓帧提供。)
+    """
+    if no_video:
+        SOURCE.stop()
+        SOURCE.set_url("")
+        print("[web] --no-video: 已关闭视频拉流(控制台只做监控/配置)", flush=True)
+        return
+
+    SOURCE.start()
+    SOURCE.set_url(rtsp_url)
+    if persist:
+        save_rtsp_config(RTSP_CONFIG_FILE, rtsp_url)
+    # ★ 启动时先探一次: 探不通就【不启动拉流线程】(线程内部也会再探,
+    #   但这里先告诉人一声, 免得以为"页面坏了")。
+    probe = probe_rtsp(rtsp_url, timeout=PROBE_TIMEOUT)
+    if probe.get("tcp_ok"):
+        print(f"[web] 视频源: {rtsp_url}  (OpenCV 预览: "
+              f"{'有' if HAVE_CV2 else '无(只能测连通性)'})", flush=True)
+    else:
+        print(f"[web] 视频源: {rtsp_url} —— {probe.get('host')}:"
+              f"{probe.get('port')} 不可达({probe.get('detail') or probe.get('error')})。"
+              f"不拉流, 不刷屏; 页面上改地址即可自动恢复。", flush=True)
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -2665,7 +3049,31 @@ def main() -> int:
     ap.add_argument("--bind", default="0.0.0.0", help="网页监听地址")
     ap.add_argument("--rtsp", default="", help="视频源 RTSP 地址(不给就用上次保存的/默认的)")
     ap.add_argument("--rtsp-config", default="", help="视频源地址的保存文件(默认 logs/console_stack/rtsp.json)")
+    ap.add_argument("--no-video", action="store_true",
+                    help="完全不拉视频(只做监控/配置面板)。生产上默认就靠自动探测, "
+                         "这个开关是给'连都不该去连'的场景用的")
+    # ★ C6: 写操作的管理口令
+    ap.add_argument("--auth-token", default="",
+                    help="写操作的管理口令。给定了就按这个校验; "
+                         "不给则依次读环境变量 GATE_CONSOLE_TOKEN、"
+                         "以及 %s" % DEFAULT_TOKEN_FILE)
+    ap.add_argument("--token-file", default=DEFAULT_TOKEN_FILE,
+                    help="访问口令文件路径(应 chmod 600, 且在仓库外)")
     args = ap.parse_args()
+
+    # ---- C6: 决定鉴权模式 ----
+    global AUTH_TOKEN, AUTH_MODE, AUTH_SOURCE
+    _tok, _src = load_auth_token(args.auth_token, args.token_file)
+    AUTH_TOKEN = _tok
+    AUTH_SOURCE = _src
+    if AUTH_TOKEN:
+        AUTH_MODE = "token"
+    elif bind_is_loopback(args.bind):
+        # 只有本机能访问 —— 放行, 但要把"怎么开鉴权"讲清楚
+        AUTH_MODE = "open"
+    else:
+        # 监听面暴露给整个网段, 却没配口令 => 写操作一律拒绝
+        AUTH_MODE = "deny"
 
     global RTSP_CONFIG_FILE
     if not args.rtsp_config:
@@ -2682,7 +3090,7 @@ def main() -> int:
         GATE_ENV_FILE = os.path.join(os.path.dirname(here), "config", "gate.env")
     else:
         GATE_ENV_FILE = os.path.abspath(args.gate_env)
-    gate_env = read_gate_env(GATE_ENV_FILE)
+    gate_env = gate_env_with_local(GATE_ENV_FILE)
 
     # ---- 设备号: 命令行 > gate.env 的 GATE_SN > 演示链路老默认 ----
     sn = (args.sn or "").strip() or (gate_env.get("GATE_SN") or "").strip() or "rk3588-01"
@@ -2721,12 +3129,9 @@ def main() -> int:
 
     # ---- 视频源: 命令行 > 上次保存的 > 默认地址 ----
     rtsp_url = args.rtsp.strip() or load_rtsp_config(RTSP_CONFIG_FILE) or DEFAULT_RTSP
-    SOURCE.start()
-    SOURCE.set_url(rtsp_url)
-    if not args.rtsp and not load_rtsp_config(RTSP_CONFIG_FILE):
-        save_rtsp_config(RTSP_CONFIG_FILE, rtsp_url)
-    print(f"[web] 视频源: {rtsp_url}  (OpenCV 预览: {'有' if HAVE_CV2 else '无(只能测连通性)'})",
-          flush=True)
+    # 只有"命令行没给 + 之前也没存过"时, 才把默认地址落盘(别覆盖人家手填的)
+    persist = (not args.rtsp) and (not load_rtsp_config(RTSP_CONFIG_FILE))
+    setup_video_source(args.no_video, rtsp_url, persist=persist)
 
     client = MqttClient(args.host, args.port, f"{args.sn}-web")
     Handler.client = client
@@ -2762,6 +3167,27 @@ def main() -> int:
           f"  生产设备号={','.join(gate_sns)}", flush=True)
     print(f"[web] 生产主题: {len(gate_result_topics)} 个分通道结果 + "
           f"{len(gate_tripwire_topics)} 个过线计数", flush=True)
+    # ---- C6: 把鉴权状态讲清楚 ----
+    if AUTH_MODE == "token":
+        print(f"[web] 鉴权: 已启用(来源: {AUTH_SOURCE}); "
+              f"写操作需带请求头 X-Gate-Token 或 Authorization: Bearer <口令>", flush=True)
+    elif AUTH_MODE == "open":
+        print(f"[web] 鉴权: 未配置口令, 但监听 {args.bind} 是本机回环 —— "
+              f"只允许本机访问, 写操作放行。", flush=True)
+        print(f"[web]   若要监听整个网段, 请设置口令(任选其一):", flush=True)
+        print(f"[web]     1) export GATE_CONSOLE_TOKEN='<你的口令>'", flush=True)
+        print(f"[web]     2) install -m 600 /dev/null {DEFAULT_TOKEN_FILE} && "
+              f"printf '%s' '<你的口令>' > {DEFAULT_TOKEN_FILE}", flush=True)
+        print(f"[web]     3) python3 scripts/web_console.py --auth-token '<你的口令>'", flush=True)
+    else:
+        print(f"[web] ★ 鉴权: 未配置访问口令, 且监听 {args.bind} 不是本机回环 —— "
+              f"所有写操作一律 401 拒绝。", flush=True)
+        print(f"[web]   只读看板照常可用; 要开写操作请设置口令(任选其一):", flush=True)
+        print(f"[web]     1) export GATE_CONSOLE_TOKEN='<你的口令>'", flush=True)
+        print(f"[web]     2) install -m 600 /dev/null {DEFAULT_TOKEN_FILE} && "
+              f"printf '%s' '<你的口令>' > {DEFAULT_TOKEN_FILE}", flush=True)
+        print(f"[web]     3) python3 scripts/web_console.py --auth-token '<你的口令>'", flush=True)
+        print(f"[web]     4) 或改为只监听本机: --bind 127.0.0.1", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

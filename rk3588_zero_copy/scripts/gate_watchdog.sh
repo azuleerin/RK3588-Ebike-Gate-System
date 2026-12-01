@@ -54,6 +54,15 @@ set -u
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
 ENV_FILE="$PROJ/config/gate.env"
 [ -r "$ENV_FILE" ] && . "$ENV_FILE"
+# ★ 2026-11-27(P-9): 也要加载【仓库外】的外挂配置 ——
+#   日志目录要从 /var/log.hdd 迁到 /var/lib/rk-gate/logs, 而 config/gate.env
+#   是被 Git 跟踪的禁改文件, 覆盖值只能放外挂文件。
+#   gate_env_local.sh 不存在时什么都不做, 行为与以前逐字节一致。
+# shellcheck disable=SC1091
+[ -r "$PROJ/scripts/gate_env_local.sh" ] && . "$PROJ/scripts/gate_env_local.sh"
+# ★ L1 的判定逻辑单独抽一份(纯函数), 单测与主循环用【同一份】逻辑
+# shellcheck disable=SC1091
+[ -r "$PROJ/scripts/gate_watchdog_l1.sh" ] && . "$PROJ/scripts/gate_watchdog_l1.sh"
 
 UNIT=rk-gate.service
 LOG_DIR="${GATE_LOG_DIR:-/var/log}"
@@ -249,6 +258,27 @@ while true; do
 
     # -----------------------------------------------------------------------
     # 3) L1 整机心跳: 日志 mtime 停滞
+    #
+    #    ★★ 2026-11-27 加固(P-9)—— 三个要点, 都是"分清楚谁在骗人":
+    #
+    #    (a) copytruncate 轮转【不会】误判成整机卡死:
+    #        logrotate 的 copytruncate 是"复制内容后把原文件清零" ——
+    #        同一个 inode, 而且 truncate 会刷新 mtime。
+    #        所以路径上的 mtime 永远是新鲜的, L1 不会在轮转瞬间误判。
+    #        (有单测: tests/test_watchdog_l1.py, 用真 logrotate 跑一遍)
+    #
+    #    (b) 但【改名式】轮转(rename/create)不一样: 进程手里的 fd 会跟着
+    #        被改名的老 inode 走, 路径上的新文件从此没人写 -> mtime 冻结。
+    #        现在多看一个信号: 日志文件的 inode 变没变。
+    #        变了 = 刚轮转过 -> 重新计时, 这一轮不判停滞。
+    #
+    #    (c) 最阴的一种: 日志文件被【删掉重建】——
+    #        armbian-ramlog 用 rsync 把 /var/log 整棵树盖到 /var/log.hdd,
+    #        而 rsync 落盘是"临时文件 + rename", 于是业务进程手里的 fd
+    #        指向了【已被 unlink 的旧 inode】, 路径上的文件永远不再更新。
+    #        这时要把"日志管道断了"与"整机卡死"分开报: 处置一样(重启,
+    #        让它重新打开日志), 但结论不能写成"整机卡死" ——
+    #        那是误判, 会把排查方向带偏(以为业务卡了, 其实是日志被换了)。
     # -----------------------------------------------------------------------
     mt_out=0; mt_err=0
     [ -f "$OUT_LOG" ] && mt_out=$(stat -c %Y "$OUT_LOG" 2>/dev/null || echo 0)
@@ -256,8 +286,25 @@ while true; do
     last=$mt_out
     [ "$mt_err" -gt "$last" ] && last=$mt_err
     age=$((now - last))
+
+    # (b) inode 变了 = 日志刚被轮转/替换 -> 重新计时, 这一轮不判停滞
+    _inode=$(stat -c %i "$ERR_LOG" 2>/dev/null || echo 0)
+    _inode_prev=$(state_get log_inode 0)
+    if [ "$_inode" != "0" ] && [ "$_inode" != "$_inode_prev" ]; then
+        state_set log_inode "$_inode"
+        note "日志文件已更换(inode ${_inode_prev} -> ${_inode}), 重新计时(不判停滞)"
+        continue
+    fi
+
     if [ "$age" -gt "$STALL_SEC" ]; then
-        alert "L1 整机心跳停了 ${age}s (阈值 ${STALL_SEC}s) —— 判定整机卡死, 重启服务"
+        # (c) 区分"日志管道断了"与"整机卡死"
+        _sink=$(l1_sink_state "$ERR_LOG" "$pid")
+        if [ "$_sink" = "BROKEN" ]; then
+            _fd2=$(readlink "/proc/$pid/fd/2" 2>/dev/null || echo "")
+            alert "L1 日志管道断了(${age}s 无新日志, 但进程 stderr 指向 ${_fd2:-未知}, 不是 ${ERR_LOG}) —— 判定【日志被替换或删除】, 重启服务以重新打开日志"
+        else
+            alert "L1 整机心跳停了 ${age}s (阈值 ${STALL_SEC}s) —— 判定整机卡死, 重启服务"
+        fi
         systemctl restart "$UNIT" 2>&1 | head -3 >&2
         state_set last_start_ts "$now"
         # ★★ 这里【绝对不能】删状态文件:

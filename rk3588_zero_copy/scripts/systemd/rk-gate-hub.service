@@ -1,0 +1,83 @@
+[Unit]
+Description=RK3588 门禁业务中枢 (Phase 2: 4 路配置/计数/审计, 只听本机)
+Documentation=file:///home/seeed/rk_deploy/docs/p2c_hub_p9_report.md
+After=network-online.target
+Wants=network-online.target
+
+# ★ 故意【不】写 Requires= / Before=rk-gate.service:
+#   中枢是"看板 + 配置"这一层, 生产推理 rk_gate 完全不依赖它;
+#   两条线各自只读生产日志与 MQTT, 谁先谁后无所谓。
+#   写成 Requires 的话, 中枢崩了会把业务 rk-gate 一起拖停 ——
+#   而业务才是那个不能停的东西。
+#
+# ★ 也不写 After=rk-gate.service: 中枢要读 rk_gate 的日志尾部,
+#   但那是"读文件", 业务还没起的时候读不到而已, 不该互相等待。
+
+# 启动频率限制: 5 分钟内失败 10 次 -> 停在 failed 不再重试
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=seeed
+Group=seeed
+WorkingDirectory=/home/seeed/rk_deploy/rk3588_zero_copy
+
+# ★ 数据目录 /var/lib/rk-gate/hub —— 【刻意避开】/var/log(zram) 与
+#   /var/log.hdd(ramlog 镜像区)两棵树。P-9 的假重启就出在镜像区里:
+#   那两棵树互为镜像, armbian-ramlog 每次 logrotate 都会用陈旧副本
+#   覆盖活日志, 业务进程的 stderr fd 于是指向"(deleted)"的孤儿 inode,
+#   看门狗 L1 判"整机心跳停了" -> 假重启。
+#   StateDirectory 由 systemd 以 root 建好, 再 chown 给 User=seeed。
+StateDirectory=rk-gate/hub
+StateDirectoryMode=0750
+
+# ★ 端口/干跑/外设串口全部走环境变量, 换配置不必改 unit。
+#   默认 --dry-run: 外设只打日志不发字节 —— 没有硬件也不影响中枢跑起来,
+#   等真硬件接上了再把 GATE_HUB_DRY_RUN 改成 0 并填串口。
+Environment=GATE_HUB_PORT=18080
+Environment=GATE_HUB_DATA_DIR=/var/lib/rk-gate/hub
+Environment=GATE_HUB_LOG_DIR=/var/lib/rk-gate/hub
+Environment=GATE_HUB_DRY_RUN=1
+# ★ 下面两个留空 = 不碰硬件。接真硬件时填上(如 /dev/ttyUSB0 / /dev/ttyUSB1),
+#   并把 GATE_HUB_DRY_RUN 改成 0 —— live 模式下中枢启动时会自己告警。
+Environment=GATE_LED_PORT=
+Environment=GATE_RELAY_PORT=
+
+ExecStart=/home/seeed/rk_deploy/rk3588_zero_copy/scripts/start_gate_hub.sh
+
+# 中枢崩了要自己回来: 它挂了 = 看板与配置界面全没了
+Restart=on-failure
+RestartSec=5
+
+# ★ 日志由启动脚本自己重定向进 /var/lib/rk-gate/hub/hub.log:
+#   本板 journald 是 Storage=volatile(重启即丢), 而 systemd 的 append:
+#   文件是在 ExecStart 之前打开的 —— 那时 StateDirectory 未必已建好,
+#   两者先后顺序在不同版本上并不一致。交给脚本自己开, 顺序才是确定的。
+SyslogIdentifier=rk-gate-hub
+
+# 不产生 core 文件
+LimitCORE=0
+NoNewPrivileges=true
+PrivateTmp=true
+
+# cgroup 内存上限: 中枢只做"读日志尾部 + 写 SQLite + 起 HTTP",
+# 稳态几十 MB。
+# ★ 2026-12-01(C15) 上调: 预览功能会在中枢【下面】拉起常驻的 OpenCV
+#   抓帧 worker(scripts/snap_rtsp_frame.py --worker), 它要解 1080p H.264,
+#   实测 RSS 约 130 MB(见下表)。原来的 192M/256M 是"中枢只有自己"时定的,
+#   加上 worker 之后:
+#       中枢本体        43 MB
+#       1 个 worker   131 MB   (现网 4 路共用一个源 -> 只有 1 个)
+#       合计          174 MB
+#   174 MB 已经贴着原来的 MemoryHigh=192M 了 -> 会触发 cgroup 回收/节流。
+#   这里抬到 288M/384M: 装 2 个 worker(305 MB)也还在 MemoryMax 之内。
+#   ★ 上限只是【天花板】不是预留 —— 平时不用预览时中枢仍然只占 43 MB。
+#   ★ 另外 hub_preview.py 里对常驻 worker 数量做了硬上限(MAX_WORKERS=2),
+#     所以无论配置里有多少个不同的源地址, 内存都不会失控到 OOM。
+MemoryHigh=288M
+MemoryMax=384M
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target
