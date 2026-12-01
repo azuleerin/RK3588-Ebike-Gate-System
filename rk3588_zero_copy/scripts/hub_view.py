@@ -141,6 +141,7 @@ def _card(ch: dict, cnt: dict) -> str:
     det = "开" if ch.get("detect_enabled") else "关"
     return f"""<div class="card">
 <h2>{esc(cid)} · {esc(loc)}</h2>
+<img class="snap prev" id="prev-{cid}" alt="{esc(cid)} 低帧率预览" style="display:none">
 <div class="hot">
 <div class="row"><label>方向</label>
 <select id="dir-{cid}">
@@ -199,6 +200,16 @@ def render_page(st: dict) -> bytes:
             "<button onclick=\"saveTok()\">记住</button>"
             "<button class='ghost' onclick=\"clearTok()\">清除</button>"
             "<span class='hint' id='tokhint'></span>"
+            "</div>"
+            # ★ C14: 4 路低帧率预览的总开关 —— 【默认关闭】。
+            #   唯一的预览出口是中枢 18080 的 /api/preview/<ch>.jpg, 经控制台
+            #   反代暴露成 /hub/api/preview/<ch>.jpg (BASE 已经按页面路径算好)。
+            #   默认关闭是为了"谁打开页面都不会持续占带宽"; 切到后台标签页
+            #   (document.hidden)会自动暂停轮询。
+            "<div class='tokbox'>"
+            "<button id='prevbtn' onclick=\"togglePrev()\">开启 4 路低帧率预览</button>"
+            "<span class='hint' id='prevhint'>默认关闭 —— 开启后每 500 ms 拉一次 4 路"
+            "(同源去重, 4 路共用一个源时实际只抓 1 次)</span>"
             "</div>"
             f"<div class='bar'>"
             f"<div>统计日期 <b>{esc(st.get('date', ''))}</b> · "
@@ -344,6 +355,62 @@ function snap(id){
   img2.onerror=function(){if(hint)hint.textContent='抓拍失败（相机/中继不可达）';};
   img2.src=BASE+'/snapshot.jpg?ch='+id+'&t='+Date.now();
 }
+
+// ★ C14: 4 路低帧率预览 —— 默认【关闭】, 由页面顶部的总开关控制。
+//   · 出口唯一: 中枢 /api/preview/<ch>.jpg, 经控制台反代 = /hub/api/preview/<ch>.jpg
+//     (BASE 已经是按当前页面路径现算的, 独立跑中枢与经反代都能用)
+//   · 服务端按【源 RTSP URL】去重 + 节流(2 FPS), 4 路共用一个源时
+//     实际只抓 1 次源帧 —— 这里的 4 个请求是同一份数据。
+//   · t=Date.now() 只是浏览器端的缓存破坏参数, 服务端【忽略】它:
+//     缓存的 key 是源 URL, 所以 t 绕不过服务端的节流。
+//   · 切到后台标签页(document.hidden)自动暂停, 回前台再继续 ——
+//     不然一个没人看的标签页会一直占带宽。
+const PREV_MS = 500;
+let prevOn = false, prevTimer = null;
+
+function prevImgs(){
+  return Array.prototype.slice.call(document.querySelectorAll('img.prev'));
+}
+function prevIds(){
+  return prevImgs().map(function(el){return (el.id||'').replace(/^prev-/,'');});
+}
+function prevTick(){
+  if(!prevOn || document.hidden) return;
+  prevImgs().forEach(function(el){
+    const id=(el.id||'').replace(/^prev-/,'');
+    if(!id) return;
+    const img2=new Image();
+    img2.onload=function(){el.src=img2.src;el.style.display='block';};
+    img2.onerror=function(){el.style.display='none';};
+    img2.src=BASE+'/preview/'+encodeURIComponent(id)+'.jpg?t='+Date.now();
+  });
+}
+function prevStart(){
+  prevTick();
+  if(prevTimer) clearInterval(prevTimer);
+  prevTimer=setInterval(prevTick, PREV_MS);
+}
+function prevStop(){
+  if(prevTimer){clearInterval(prevTimer);prevTimer=null;}
+  prevImgs().forEach(function(el){el.style.display='none';el.removeAttribute('src');});
+}
+function togglePrev(){
+  prevOn=!prevOn;
+  const b=document.getElementById('prevbtn');
+  const h=document.getElementById('prevhint');
+  if(b) b.textContent = prevOn ? '暂停 4 路低帧率预览' : '开启 4 路低帧率预览';
+  if(prevOn){
+    prevStart();
+    if(h) h.textContent='预览已开启（每 500 ms 一次；切到后台标签页会自动暂停）';
+  }else{
+    prevStop();
+    if(h) h.textContent='预览已暂停';
+  }
+}
+document.addEventListener('visibilitychange', function(){
+  if(document.hidden){ prevStop(); }
+  else if(prevOn){ prevStart(); }
+});
 
 async function evs(){
   const tb=document.getElementById('evbody');

@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -2342,6 +2343,374 @@ class TestC16DeadDefaultsAndPreviewContract(unittest.TestCase):
         with open(path, "r", encoding="utf-8") as f:
             n = len(f.readlines())
         self.assertLessEqual(n, 450, f"gate_hub.py 有 {n} 行, 超过 450 行红线")
+
+
+class TestC14PreviewThrottleAndDedup(unittest.TestCase):
+    """C14(2026-12-01): 中枢侧 4 路低帧率预览(同源去重 + 帧率节流)。
+
+    ★ 要保证的是三件事:
+      ① 节流: 1 秒内反复请求, 底层【真实抓帧次数】必须受限于 FPS(2),
+        不能一个请求一次解码 —— 4 路 × 每 500 ms = 8 次/秒, CPU 扛不住。
+      ② 同源去重: 现网 4 路共用同一条 rtsp://127.0.0.1:8555/live,
+        缓存必须按【源 URL】而不是按通道 —— 4 路共享同一帧, 只解码 1 次。
+      ③ 单飞: 同一源上并发打过来时, 只有 1 个线程真的在抓。
+
+    ★ 架构(拍板, 严禁偏离): 唯一预览出口 = 中枢 18080 的
+      /api/preview/<ch_id>.jpg, 经 web_console 现有 /hub/api/* 反代暴露成
+      /hub/api/preview/<ch_id>.jpg。控制台保持 --no-video。
+    """
+
+    FAKE_JPEG = b"\xff\xd8\xff\xe0" + b"FAKEJPEG" * 8
+
+    # ------------------------------------------------------------------
+    # ① 节流 + 同源去重
+    # ------------------------------------------------------------------
+    def test_01_throttle_limits_real_captures(self):
+        """1 秒内 20 次请求 -> 底层真实抓帧 <= 2 次(2 FPS)。"""
+        import hub_preview
+
+        class FakeClock:
+            """可控时钟 —— 单测不能靠 sleep 赌时序。"""
+
+            def __init__(self, t):
+                self.t = t
+
+            def __call__(self):
+                return self.t
+
+        clock = FakeClock(1000.0)
+        calls = []
+
+        def mock_capture(url):
+            calls.append((url, clock.t))
+            return (self.FAKE_JPEG, "")
+
+        cache = hub_preview.PreviewCache(min_interval=0.5,
+                                         capture=mock_capture, clock=clock)
+        url = "rtsp://127.0.0.1:8555/live"
+        # 20 次 x 50 ms = 1 秒
+        for _ in range(20):
+            clock.t += 0.05
+            jpeg, err, cached = cache.get(url)
+            self.assertTrue(jpeg.startswith(b"\xff\xd8"))
+            self.assertEqual(err, "")
+        self.assertLessEqual(len(calls), 2,
+                             f"1 秒内不该抓超过 2 帧, 实抓 {len(calls)} 次")
+        self.assertGreaterEqual(len(calls), 1, "一次都没抓, 节流过头了")
+        self.assertEqual(len(cache.stats()["urls"]), 1,
+                         "同一个源在缓存里只该有 1 个条目")
+
+    def test_01b_four_channels_share_one_capture(self):
+        """4 路(ch1~ch4)共用同一源 -> 底层只抓 1 次(同源去重)。"""
+        import hub_preview
+
+        hub, _c, _d, _r = make_hub(SANDBOX)
+        # BASE_CFG 的 4 路 rtsp_url 都是 rtsp://127.0.0.1:8555/live
+        calls = []
+        old_cache = hub_preview.CACHE
+        cache = hub_preview.PreviewCache(
+            min_interval=0.5,
+            capture=lambda url: (calls.append(url), (self.FAKE_JPEG, ""))[1])
+        hub_preview.CACHE = cache
+        try:
+            for cid in ("ch1", "ch2", "ch3", "ch4"):
+                code, payload = hub_preview.handle_preview_request(hub, cid, "")
+                self.assertEqual(code, 200, f"{cid} 预览应当返回 200")
+                self.assertEqual(payload, self.FAKE_JPEG)
+            self.assertEqual(len(calls), 1,
+                             f"4 路共用一个源, 只该抓 1 次, 实抓 {len(calls)} 次")
+            self.assertEqual(len(cache.stats()["urls"]), 1)
+        finally:
+            hub_preview.CACHE = old_cache
+
+    def test_01c_fps_ceiling_is_5(self):
+        """节流间隔下限 = 200ms(5 FPS), 再快也不允许。"""
+        import hub_preview
+
+        self.assertEqual(hub_preview.PreviewCache(min_interval=0.01).min_interval,
+                         hub_preview.MIN_INTERVAL_FLOOR)
+        self.assertEqual(hub_preview.PreviewCache().min_interval,
+                         hub_preview.MIN_INTERVAL_DEFAULT)
+        # 查询串里的 fps 也一样被夹住
+        self.assertEqual(hub_preview.fps_interval("fps=100"),
+                         hub_preview.MIN_INTERVAL_FLOOR)
+        self.assertAlmostEqual(hub_preview.fps_interval("fps=1"), 1.0)
+        self.assertAlmostEqual(hub_preview.fps_interval("fps=2"), 0.5)
+        self.assertEqual(hub_preview.fps_interval("t=12345"), 0.0,
+                         "浏览器的缓存破坏参数不该影响节流")
+        self.assertEqual(hub_preview.fps_interval(""), 0.0)
+
+    # ------------------------------------------------------------------
+    # ② 单飞
+    # ------------------------------------------------------------------
+    def test_02_single_flight_under_concurrency(self):
+        """20 个并发请求打同一个源 -> 只抓 1 次(单飞锁)。"""
+        import threading as _th
+
+        import hub_preview
+
+        calls = []
+
+        def mock_capture(url):
+            calls.append(url)
+            time.sleep(0.2)          # 模拟抓帧耗时, 让并发真的撞上
+            return (self.FAKE_JPEG, "")
+
+        cache = hub_preview.PreviewCache(min_interval=0.5, capture=mock_capture)
+        url = "rtsp://127.0.0.1:8555/live"
+        results = []
+        gate = _th.Event()
+
+        def worker():
+            gate.wait()
+            results.append(cache.get(url))
+
+        threads = [_th.Thread(target=worker) for _ in range(20)]
+        for t in threads:
+            t.start()
+        gate.set()
+        for t in threads:
+            t.join(timeout=20)
+            self.assertFalse(t.is_alive(), "抓帧线程没退出")
+        self.assertEqual(len(results), 20)
+        self.assertEqual(len(calls), 1,
+                         f"并发时应只抓 1 次, 实抓 {len(calls)} 次")
+        for jpeg, _err, _cached in results:
+            self.assertEqual(jpeg, self.FAKE_JPEG)
+
+    def test_02b_idle_cache_is_purged_without_a_thread(self):
+        """超过 TTL 没人要的缓存条目会被清掉, 且【没有后台常驻线程】。"""
+        import hub_preview
+
+        class FakeClock:
+            def __init__(self, t):
+                self.t = t
+
+            def __call__(self):
+                return self.t
+
+        clock = FakeClock(1000.0)
+        calls = []
+        cache = hub_preview.PreviewCache(
+            min_interval=0.5, ttl=15.0,
+            capture=lambda url: (calls.append(url), (self.FAKE_JPEG, ""))[1],
+            clock=clock)
+        url = "rtsp://127.0.0.1:8555/live"
+        cache.get(url)
+        self.assertEqual(len(cache.stats()["urls"]), 1)
+        clock.t += 20.0                      # 20 秒没人要
+        cache.get(url)                       # 顺带触发清理
+        self.assertEqual(len(calls), 2, "过期后应该重新抓")
+        # 没有后台线程: 缓存类里不该有常驻的线程属性
+        self.assertFalse([n for n in dir(cache) if n.startswith("_thread")])
+
+    def test_02c_bad_capture_result_becomes_503_not_a_crash(self):
+        """抓帧函数返回脏数据时不能崩, 要变成 503。
+
+        ★ 回归: 处理器里 `len(body)` 碰到 int 会抛 TypeError, 客户端只看到
+          "连接被断开"(RemoteDisconnected) —— 现场根本看不出发生了什么。
+          所以脏数据必须在缓存层就被挡下来。
+        """
+        import hub_preview
+
+        hub, _c, _d, _r = make_hub(SANDBOX)
+        old = hub_preview.CACHE
+        hub_preview.CACHE = hub_preview.PreviewCache(
+            min_interval=0.5, capture=lambda url: (200, {"error": "不该这样"}))
+        try:
+            code, payload = hub_preview.handle_preview_request(hub, "ch1", "")
+            self.assertEqual(code, 503, "脏数据必须变成 503, 不能崩")
+            self.assertIn("非法", payload.get("error", ""))
+        finally:
+            hub_preview.CACHE = old
+
+    # ------------------------------------------------------------------
+    # ③ 端到端: 经 web_console 反代
+    # ------------------------------------------------------------------
+    @contextlib.contextmanager
+    def _stack(self):
+        """起【进程内】沙盒中枢(注入 mock 抓帧) + 控制台子进程, 退出时全杀净。"""
+        for p in (PORT, PROXY_PORT):
+            if _port_busy(p):
+                self.fail(f"端口 {p} 已被占用 —— 先停掉占用它的进程再跑单测")
+        import gate_hub
+        import hub_preview
+
+        hub, _c, _d, _r = make_hub(SANDBOX)
+        calls = []
+        old_capture = hub_preview.CACHE.capture
+        old_cache = hub_preview.CACHE
+        hub_preview.CACHE = hub_preview.PreviewCache(
+            min_interval=0.5,
+            capture=lambda url: (calls.append(url), (self.FAKE_JPEG, ""))[1])
+        gate_hub.Handler.hub = hub
+
+        srv = gate_hub.ThreadingHTTPServer(("127.0.0.1", PORT), gate_hub.Handler)
+        srv.daemon_threads = True
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        con_proc = None
+        try:
+            # ★ --no-video: 控制台保持生产默认(不拉视频), 也顺带保证
+            #   这个用例不会去连真实相机。
+            con_proc = subprocess.Popen(
+                [sys.executable, os.path.join(PROJ, "scripts", "web_console.py"),
+                 "--http-port", str(PROXY_PORT), "--bind", "127.0.0.1",
+                 "--no-video",
+                 "--rtsp-config", os.path.join(SANDBOX, "rtsp.json")],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            base = f"http://127.0.0.1:{PROXY_PORT}"
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(base + "/api/state", timeout=1) as _r:
+                        _r.read()
+                    break
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.2)
+            else:
+                self.fail("沙盒控制台 20 秒内没起来")
+            yield base, calls
+        finally:
+            if con_proc is not None:
+                con_proc.terminate()
+                try:
+                    con_proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    con_proc.kill()
+                    con_proc.wait(timeout=5)
+                for pipe in (con_proc.stdout, con_proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+            srv.shutdown()
+            srv.server_close()
+            hub_preview.CACHE.capture = old_capture
+            hub_preview.CACHE = old_cache
+
+    def test_03_e2e_through_console_proxy(self):
+        """经控制台反代: 合法通道 200 + image/jpeg + no-store; 非法通道真 404。"""
+        with self._stack() as (base, calls):
+            # ---- 合法通道 ----
+            req = urllib.request.Request(base + "/hub/api/preview/ch1.jpg?t=123")
+            with urllib.request.urlopen(req, timeout=15) as r:
+                code = r.status
+                ctype = r.headers.get("Content-Type")
+                cache_ctl = r.headers.get("Cache-Control")
+                body = r.read()
+            self.assertEqual(code, 200, "合法通道必须 200")
+            self.assertEqual(ctype, "image/jpeg",
+                             f"Content-Type 必须是 image/jpeg, 实得 {ctype!r}")
+            self.assertEqual(cache_ctl, "no-store",
+                             f"必须有 Cache-Control: no-store, 实得 {cache_ctl!r}")
+            self.assertEqual(body, self.FAKE_JPEG)
+            self.assertEqual(len(calls), 1, "只该抓 1 次")
+
+            # ---- 非法通道: 必须是真的 404, 且经反代原样透传(C12) ----
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(base + "/hub/api/preview/ch99.jpg",
+                                       timeout=15)
+            self.assertEqual(cm.exception.code, 404,
+                             "非法通道必须是真 404, 不能被反代伪装成 200")
+            payload = json.loads(cm.exception.read().decode("utf-8"))
+            self.assertIn("ch99", payload.get("error", ""))
+            cm.exception.close()               # 关掉, 免得 ResourceWarning
+
+    def test_03b_direct_hub_preview(self):
+        """直接打中枢(不经反代): 同样的 200 / image/jpeg / no-store / 404。"""
+        import gate_hub
+        import hub_preview
+
+        hub, _c, _d, _r = make_hub(SANDBOX)
+        calls = []
+        old_cache = hub_preview.CACHE
+        hub_preview.CACHE = hub_preview.PreviewCache(
+            min_interval=0.5,
+            capture=lambda url: (calls.append(url), (self.FAKE_JPEG, ""))[1])
+        gate_hub.Handler.hub = hub
+        srv = gate_hub.ThreadingHTTPServer(("127.0.0.1", PORT), gate_hub.Handler)
+        srv.daemon_threads = True
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{PORT}/api/preview/ch2.jpg", timeout=15) as r:
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.headers.get("Content-Type"), "image/jpeg")
+                self.assertEqual(r.headers.get("Cache-Control"), "no-store")
+                self.assertEqual(r.read(), self.FAKE_JPEG)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{PORT}/api/preview/ch99.jpg", timeout=15)
+            self.assertEqual(cm.exception.code, 404)
+            cm.exception.close()               # 关掉, 免得 ResourceWarning
+            self.assertEqual(len(calls), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            hub_preview.CACHE = old_cache
+
+    # ------------------------------------------------------------------
+    # ④ 页面 + 红线
+    # ------------------------------------------------------------------
+    def test_04_page_has_preview_toggle_default_off(self):
+        """页面要有 4 路预览位 + 顶部总开关(默认关) + 后台自动暂停。"""
+        hub, _c, _d, _r = make_hub(SANDBOX)
+        html = render_page(hub.status()).decode()
+        for cid in ("ch1", "ch2", "ch3", "ch4"):
+            self.assertIn(f'id="prev-{cid}"', html,
+                          f"{cid} 卡片里没有预览图位")
+        self.assertIn("togglePrev", html)
+        self.assertIn("开启 4 路低帧率预览", html)
+        self.assertIn("document.hidden", html, "切后台必须能自动暂停")
+        self.assertIn("/preview/", html, "页面要按 BASE 现算预览地址")
+        # ★ 默认关闭: 按钮初始文案是"开启", 且预览图初始隐藏
+        self.assertIn(">开启 4 路低帧率预览<", html)
+        self.assertIn('id="prev-ch1" alt="ch1 低帧率预览" style="display:none"',
+                      html)
+
+    def test_05_gate_hub_line_budget_still_holds(self):
+        """C14 动了预览, 但 gate_hub.py 必须仍然 <= 450 行。"""
+        path = os.path.join(PROJ, "scripts", "gate_hub.py")
+        with open(path, "r", encoding="utf-8") as f:
+            n = len(f.readlines())
+        self.assertLessEqual(n, 450, f"gate_hub.py 有 {n} 行, 超过 450 行红线")
+
+    def test_06_no_rk_zero_copy_and_no_background_thread(self):
+        """预览绝不能拉起 rk_zero_copy, 也不能有后台常驻线程。"""
+        import ast
+
+        path = os.path.join(PROJ, "scripts", "hub_preview.py")
+        with open(path, "r", encoding="utf-8") as f:
+            src = f.read()
+        tree = ast.parse(src)
+
+        # ★ 文档里可以【提到】rk_zero_copy(说明"绝不碰它"), 但真正的代码里
+        #   不能出现 —— 所以先把所有 docstring 摘掉再查。
+        docs = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.FunctionDef,
+                                 ast.AsyncFunctionDef, ast.ClassDef)):
+                d = ast.get_docstring(node, clean=False)
+                if d is not None:
+                    docs.add(d)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if node.value in docs:
+                    continue
+                self.assertNotIn("rk_zero_copy", node.value,
+                                 "预览代码里不许出现 rk_zero_copy(NPU 不该被占用)")
+
+        # 抓帧只许用 snap_rtsp_frame.py(OpenCV 解 1 帧)
+        self.assertIn("snap_rtsp_frame.py", src)
+
+        # 不许自己起线程(缓存的过期清理靠请求顺带做, 不靠后台循环)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                self.assertNotEqual(node.func.attr, "Thread",
+                                    "hub_preview.py 不该自己起后台线程")
 
 
 if __name__ == "__main__":

@@ -29,11 +29,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -49,6 +47,8 @@ from hub_config import (DraftConfig, add_driver_args, default_error_log,  # noqa
                        driver_options, normalize_operator)
 from hub_counter import Counter, today  # noqa: E402
 from hub_inputs import LogTailWatcher, MqttWatcher, count_gate  # noqa: E402
+from hub_preview import (capture_channel, handle_preview_request,  # noqa: E402
+                         query_param)
 from hub_view import render_page  # noqa: E402
 
 DEFAULT_DATA_DIR = "/home/seeed/rk-gate-hub"
@@ -257,10 +257,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *a):        # 静音默认的 stderr 日志
         pass
 
-    def _send(self, code: int, body: bytes, ctype="application/json") -> None:
+    def _send(self, code: int, body: bytes, ctype="application/json",
+              extra: tuple = ()) -> None:
         self.send_response(code)
-        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        # ★ 图片不带 charset(JPEG 挂 charset 是不对的); 其余照旧
+        self.send_header("Content-Type",
+                         ctype if ctype.startswith("image/") else ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        for k, v in extra:                  # ★ C14: Cache-Control 等附加头
+            self.send_header(k, v)
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -295,45 +300,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"records": self.hub.db.recent(50)})
         if path == "/api/snapshot.jpg":
             return self._snapshot()
+        if path.startswith("/api/preview/"):
+            return self._preview(path[len("/api/preview/"):])
         return self._json(404, {"error": "not found"})
 
     def _snapshot(self):
-        """按需抓 1 帧实景 JPEG(只抓一帧, 不常驻拉流)。
+        """按需抓 1 帧实景 JPEG(只抓一帧, 不常驻拉流)。实现见 hub_preview.py。"""
+        code, payload = capture_channel(self.hub, query_param(self.path, "ch"))
+        if code == 200:
+            return self._send(200, payload, "image/jpeg")
+        return self._json(code, payload)
 
-        ★ 走【子进程】而不是在进程里 import cv2 —— 中枢是纯标准库的,
-          解码器留给 scripts/snap_rtsp_frame.py。
-        ★ 地址走 stdin 传, 不进命令行 —— RTSP 地址里可能带账号密码,
-          进命令行会被 ps 看到。
-        """
-        qs = self.path.split("?", 1)[1] if "?" in self.path else ""
-        cid = ""
-        for kv in qs.split("&"):
-            if kv.startswith("ch="):
-                cid = urllib.parse.unquote(kv[3:])
-        ch = None
-        for c in self.hub.channels():
-            if c["id"] == cid:
-                ch = c
-                break
-        if not ch:
-            return self._json(404, {"error": f"未知通道 {cid}"})
-        url = ch.get("rtsp_url", "")
-        if not url:
-            return self._json(404, {"error": "该通道没有配置 RTSP 地址"})
-        try:
-            p = subprocess.run(
-                [sys.executable, os.path.join(_HERE, "snap_rtsp_frame.py"),
-                 "--url", "-"], input=url.encode(), capture_output=True,
-                timeout=20)
-            jpeg = p.stdout
-        except subprocess.TimeoutExpired:
-            return self._json(504, {"error": "抓拍超时(相机/中继不可达)"})
-        except OSError as e:
-            return self._json(500, {"error": f"抓拍失败: {e}"})
-        if p.returncode != 0 or not jpeg:
-            err = (p.stderr or b"").decode("utf-8", "replace").strip()
-            return self._json(502, {"error": f"抓拍失败: {err or '无画面'}"})
-        return self._send(200, jpeg, "image/jpeg")
+    def _preview(self, rest: str):
+        """C14: 4 路低帧率预览(同源去重 + 帧率节流)。实现见 hub_preview.py。"""
+        code, payload = handle_preview_request(self.hub, rest, self.path)
+        if code == 200:
+            return self._send(200, payload, "image/jpeg",
+                              (("Cache-Control", "no-store"),))
+        return self._json(code, payload)
 
     def do_POST(self):  # noqa: N802
         path = self.path.split("?", 1)[0]
