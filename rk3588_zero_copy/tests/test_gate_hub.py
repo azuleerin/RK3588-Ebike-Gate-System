@@ -2164,5 +2164,185 @@ class TestC7C8GbkAndRelayRelease(unittest.TestCase):
                           "★ SIGTERM 之后必须发出落杆(断开)指令")
 
 
+class TestC16DeadDefaultsAndPreviewContract(unittest.TestCase):
+    """C16(2026-12-01): 清理 8554 死默认值 + 定性 preview_url 契约。
+
+    ★ 要修的是什么:
+      控制台的默认视频源一直指着 rtsp://127.0.0.1:8554/camera1 —— 那是
+      MP4 回放时代的地址, 现网早就没人监听了(生产 4 路连的是 8555/live,
+      8555 是 rtsp_fanout_server.py 的端口)。留着这个死默认值的后果:
+        · 页面上的"视频源"默认是一个连不通的地址, 现场以为配置坏了;
+        · 控制台一启动就去探一个空端口。
+
+    ★ preview_url 的新契约:
+      4 路低帧率预览统一由中枢 18080 提供(/api/preview/<ch_id>.jpg),
+      经控制台反代暴露为 /hub/api/preview/<ch_id>.jpg —— 站内相对路径。
+      旧的 http://127.0.0.1:8080/preview/chN 指向的端点从来不存在。
+    """
+
+    # ------------------------------------------------------------------
+    # ① 死默认值
+    # ------------------------------------------------------------------
+    def test_01_default_rtsp_is_not_the_dead_8554(self):
+        """默认视频源与页面上的一切快捷入口都不得再指向 8554/camera1。"""
+        import web_console
+
+        self.assertNotIn("8554", web_console.DEFAULT_RTSP,
+                         f"默认视频源还是死地址: {web_console.DEFAULT_RTSP}")
+        self.assertEqual(web_console.DEFAULT_RTSP, "rtsp://127.0.0.1:8555/live",
+                         "默认视频源必须是现网中继 8555/live")
+
+        # 快捷按钮(页面 HTML 里硬编码的那两个)
+        for name, url in web_console.CAMERA_PRESETS:
+            self.assertNotIn("8554", url, f"快捷项 {name} 还指着 8554")
+
+        # 整个页面 HTML: 一处 8554 都不能有(除了下面单独查的注释外)
+        page = web_console.PAGE
+        self.assertNotIn("8554/camera1", page,
+                         "页面里还有指向 8554/camera1 的死地址")
+
+        # 栈启动脚本的默认值同样要改
+        stack = os.path.join(PROJ, "scripts", "start_console_stack.sh")
+        with open(stack, "r", encoding="utf-8") as f:
+            body = f.read()
+        self.assertNotIn('DEFAULT_RTSP="rtsp://127.0.0.1:8554/camera1"', body,
+                         "start_console_stack.sh 的默认视频源还是死地址")
+        self.assertIn('DEFAULT_RTSP="rtsp://127.0.0.1:8555/live"', body)
+
+        # ★ 但离线回放工具自己的端口必须保持 8554(不误伤离线回放),
+        #   而且【绝对不能】改成 8555 —— 那是生产中继的端口, 会被顶掉。
+        replay = os.path.join(PROJ, "scripts", "rtsp_replay_server.py")
+        with open(replay, "r", encoding="utf-8") as f:
+            body = f.read()
+        self.assertIn("DEFAULT_PORT = 8554", body,
+                      "离线回放服务器的默认端口被改了 —— 它必须与自己的 "
+                      "/camera1 路径配套")
+
+    # ------------------------------------------------------------------
+    # ② --no-video: 零 TCP 建连 + 没有后台拉流线程
+    # ------------------------------------------------------------------
+    def test_02_no_video_opens_no_tcp_connection(self):
+        """--no-video 模式下控制台【一个 TCP 包都不发】。
+
+        ★ 用一个真的监听端口来数连接数 —— 只断言"没调某个函数"是不够的,
+          那种断言挡不住"换个地方又去连了一次"。
+        ★ 必须带【对照组】: 开视频时【确实】要连上, 否则这个断言可能是空的
+          (比如监听器根本没工作, 测试却"通过"了)。
+        """
+        import socket
+        import threading
+
+        import web_console
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(16)
+        port = srv.getsockname()[1]
+        hits = []
+        stop = threading.Event()
+
+        def _accept_loop():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except (socket.timeout, OSError):
+                    continue
+                hits.append(time.time())
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        th = threading.Thread(target=_accept_loop, daemon=True)
+        th.start()
+        old_source = web_console.SOURCE
+        try:
+            url = f"rtsp://127.0.0.1:{port}/live"
+
+            # ---- 生产默认: --no-video ----
+            web_console.SOURCE = web_console.RtspSource()
+            web_console.setup_video_source(True, url)
+            time.sleep(2.0)
+            self.assertEqual(len(hits), 0,
+                             f"--no-video 模式不该有任何 TCP 建连, 实收 {len(hits)} 次")
+            self.assertFalse(web_console.SOURCE._thread.is_alive(),
+                             "--no-video 模式不该有后台拉流线程在跑")
+            self.assertEqual(web_console.SOURCE.get_url(), "",
+                             "--no-video 模式不该留着任何视频源地址")
+
+            # ---- 对照组: 开视频就一定会连(证明这个断言不是空的) ----
+            web_console.SOURCE = web_console.RtspSource()
+            web_console.setup_video_source(False, url)
+            time.sleep(2.0)
+            self.assertGreater(len(hits), 0,
+                               "对照组失效: 开视频时连上了才对 —— "
+                               "说明监听器正常工作, 上面那个 0 次才是真结论")
+            self.assertTrue(web_console.SOURCE._thread.is_alive(),
+                            "开视频时后台拉流线程应该在跑")
+            web_console.SOURCE.stop()
+        finally:
+            stop.set()
+            try:
+                web_console.SOURCE.stop()
+                # 等后台拉流线程真的退出 —— 别把沙盒线程留给后面的用例
+                web_console.SOURCE._thread.join(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+            web_console.SOURCE = old_source
+            srv.close()
+
+    # ------------------------------------------------------------------
+    # ③ preview_url 契约
+    # ------------------------------------------------------------------
+    def test_03_example_channels_pass_validate(self):
+        """示例配置必须完整通过 validate(), 且 preview_url 是新契约。"""
+        cfg_path = os.path.join(PROJ, "config", "channels.example.json")
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+
+        out = validate(cfg)                       # 校验通过则返回规范化副本
+        chans = out["channels"]
+        self.assertEqual(len(chans), 4)
+        for i, ch in enumerate(chans, 1):
+            self.assertEqual(ch["preview_url"], f"/hub/api/preview/ch{i}.jpg",
+                             f"ch{i} 的 preview_url 不是新契约")
+            self.assertTrue(ch["preview_url"].startswith("/hub/api/preview/"))
+
+    def test_04_preview_url_accepts_relative_and_empty_rejects_others(self):
+        """preview_url: 站内相对路径/空串/http(s) 都收, 其它一律拒。"""
+        good = [
+            "/hub/api/preview/ch1.jpg",
+            "/hub/api/preview/ch4.jpg",
+            "",
+            "http://127.0.0.1:8080/preview/ch1",     # 兼容老配置
+            "https://example.com/p.jpg",
+        ]
+        for v in good:
+            cfg = json.loads(json.dumps(BASE_CFG))
+            cfg["channels"][0]["preview_url"] = v
+            out = validate(cfg)
+            self.assertEqual(out["channels"][0]["preview_url"], v.strip(),
+                             f"preview_url={v!r} 本该被接受")
+
+        for v in ["ftp://x/p.jpg", "rtsp://127.0.0.1:8554/live",
+                  "/somewhere/else.jpg", "javascript:alert(1)"]:
+            cfg = json.loads(json.dumps(BASE_CFG))
+            cfg["channels"][0]["preview_url"] = v
+            with self.assertRaises(ConfigError, msg=f"preview_url={v!r} 本该被拒"):
+                validate(cfg)
+
+    # ------------------------------------------------------------------
+    # ④ 红线: gate_hub.py 仍然 <= 450 行
+    # ------------------------------------------------------------------
+    def test_05_gate_hub_line_budget_still_holds(self):
+        """C16 动了 web_console / 渲染器, 但 gate_hub.py 必须【一行没动】。"""
+        path = os.path.join(PROJ, "scripts", "gate_hub.py")
+        with open(path, "r", encoding="utf-8") as f:
+            n = len(f.readlines())
+        self.assertLessEqual(n, 450, f"gate_hub.py 有 {n} 行, 超过 450 行红线")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

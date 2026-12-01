@@ -30,6 +30,8 @@
       · 换行/回车/制表/反引号/$/;/|/&/>/</引号/反斜杠 等【硬拒绝】并给出原因
       · 值里出现 "export " 一律硬拒绝
       · URL 必须是 rtsp:// 或 http(s):// 开头
+        (唯一例外: preview_url 允许站内相对路径 /hub/api/preview/<ch_id>.jpg
+         或空串 —— 见 C16 的 preview_url 契约)
       · mode 只能是 near|high; direction 只能是 in|out
       · 布尔只能是 true|false; tripwire 坐标必须是 0..16384 的整数
 
@@ -138,6 +140,39 @@ def _check_url(field: str, val: str) -> str:
     return val
 
 
+# ★ C16(2026-12-01): preview_url 的契约是【站内相对路径】。
+#   4 路低帧率预览由中枢 18080 提供(/api/preview/<ch_id>.jpg),
+#   经控制台反代暴露为 /hub/api/preview/<ch_id>.jpg —— 浏览器拿到的是
+#   相对路径, 所以换 IP、换端口都不用改配置。
+#   为什么不能继续用绝对 URL: 旧的 http://127.0.0.1:8080/preview/chN 指向的
+#   端点从来就不存在(8080 上只有控制台自己), 是个纯死地址。
+#   仍然接受 http(s):// 绝对 URL —— 现场老配置里可能有, 不因为这次收紧
+#   就把人家已经落地的配置判成非法。
+_PREVIEW_REL_PREFIX = "/hub/api/preview/"
+
+
+def _check_preview_url(field: str, val: str) -> str:
+    """preview_url 允许三种写法: 空串 / 站内相对路径 / http(s) 绝对 URL。"""
+    if val is None:
+        val = ""
+    if not isinstance(val, str):
+        raise ConfigError(f"{field} 必须是字符串")
+    v = val.strip()
+    if v == "":
+        return ""                     # 空串 = 这一路不出预览
+    _check_text(field, v, allow_space=False)
+    for ch in v:
+        if ch not in _ALLOWED_URL:
+            raise ConfigError(f"{field} 含不允许的字符 {ch!r}")
+    if v.startswith(_PREVIEW_REL_PREFIX):
+        return v                      # 新契约: 站内相对路径
+    if v.startswith("http://") or v.startswith("https://"):
+        return v                      # 兼容: 绝对 URL
+    raise ConfigError(
+        f"{field} 必须是站内相对路径 {_PREVIEW_REL_PREFIX}<ch_id>.jpg "
+        f"或 http:// / https:// 绝对 URL (或空串表示不出预览)")
+
+
 def _check_bool(field: str, val) -> bool:
     if not isinstance(val, bool):
         raise ConfigError(f"{field} 必须是 true/false(不接受字符串)")
@@ -204,8 +239,11 @@ def validate(cfg: dict) -> dict:
             "location": _check_text(f"{cid}.location", ch.get("location", ""),
                                     allow_space=True),
             "rtsp_url": _check_url(f"{cid}.rtsp_url", ch.get("rtsp_url", "")),
-            "preview_url": _check_url(f"{cid}.preview_url",
-                                      ch.get("preview_url", "http://127.0.0.1:8080/")),
+            # ★ C16: 走 preview 专用校验(允许站内相对路径与空串),
+            #   默认值也从那个不存在的 http://127.0.0.1:8080/ 改成空串 ——
+            #   没写 preview_url 就是"不出预览", 而不是指向一个假地址。
+            "preview_url": _check_preview_url(f"{cid}.preview_url",
+                                              ch.get("preview_url", "")),
             "mode": mode,
             "direction": direction,
             "detect_enabled": _check_bool(f"{cid}.detect_enabled",

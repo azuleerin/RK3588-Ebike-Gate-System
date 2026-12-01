@@ -28,7 +28,9 @@
     python3 scripts/rtsp_replay_server.py
 
     # 换端口/路径/视频
-    python3 scripts/rtsp_replay_server.py --port 8555 --path /cam2 \
+    #   ★ 不要用 8555: 那是现网中继(rtsp_fanout_server.py)的端口,
+    #     回放服务器占上去会把生产 4 路的源顶掉。这里用 8564 举例。
+    python3 scripts/rtsp_replay_server.py --port 8564 --path /cam2 \
         --video /home/seeed/电动车素材.mp4
 
     # 假死模式: 握手成功后一直不说话(模拟网线松了), 用来验重连
@@ -68,6 +70,13 @@ ES_DUMP = next((p for p in ES_DUMP_CANDIDATES if os.path.exists(p)),
                ES_DUMP_CANDIDATES[0])
 
 DEFAULT_VIDEO = "/home/seeed/testvideo3.mp4"
+# ★ C16(2026-12-01): 8554 保持不变 —— 这个文件是【独立的离线回放工具】,
+#   它的默认端口必须与自己的默认路径配套(8554 + /camera1 = 本文件顶部
+#   文档里那个 rtsp://127.0.0.1:8554/camera1)。
+#   ★ 千万不要"顺手"把它改成 8555: 8555 是现网中继
+#     (rtsp_fanout_server.py)的端口, 回放服务器占上去会把生产 4 路的源顶掉。
+#   C16 清掉的是【代码里指向 8554 的默认视频源】(web_console.py /
+#   start_console_stack.sh), 不是这个工具本身。
 DEFAULT_PORT = 8554
 DEFAULT_PATH = "/camera1"
 

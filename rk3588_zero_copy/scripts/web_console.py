@@ -222,11 +222,18 @@ LOCK = threading.RLock()
 #   页面只显示一句"视频源连接失败", 现场根本不知道是地址错了还是相机没开机。
 #   所以这个地址必须能【现场手填 + 立刻测通不通 + 自动重连】, 而不是改代码重编译。
 
-DEFAULT_RTSP = "rtsp://127.0.0.1:8554/camera1"   # 默认视频源: 板子上的本地回放服务
-#   (scripts/rtsp_replay_server.py 把本地视频当摄像头推出来 —— 没相机也能演示/验收)
+DEFAULT_RTSP = "rtsp://127.0.0.1:8555/live"   # 默认视频源: 板子上的本地中继
+#   (scripts/rtsp_fanout_server.py, 只听 127.0.0.1:8555 —— 生产 4 路就拉它)
+# ★ C16(2026-12-01): 旧默认是 "rtsp://127.0.0.1:8554/camera1", 那是
+#   MP4 回放时代的地址, 现网早就不用了 —— rk_gate 4 路连的是 8555/live,
+#   8554 上现在【什么也没有】(回放服务器不常驻)。留着它做默认值, 后果是:
+#     · 控制台一启动就去探一个没人监听的端口 -> 永远 unreachable;
+#     · 页面上的"视频源"默认是个死地址, 现场以为配置坏了。
+#   离线演示用的回放服务器(scripts/rtsp_replay_server.py)仍然是独立工具,
+#   它的默认端口 8554 保持不变 —— 见该文件顶部说明。
 # 真相机地址现场填进输入框即可, 页面上有快捷按钮:
 CAMERA_PRESETS = [
-    ("本地回放(演示用)", "rtsp://127.0.0.1:8554/camera1"),
+    ("本机中继(生产)", "rtsp://127.0.0.1:8555/live"),
     ("真实相机", "rtsp://192.168.8.200:8557/h264"),
 ]
 PROBE_TIMEOUT = 1.5      # 连通性测试的 TCP 握手超时(秒)—— 要"立刻"出红字, 不能等几十秒
@@ -326,15 +333,31 @@ def probe_rtsp(url: str, timeout: float = PROBE_TIMEOUT) -> dict:
         sock.settimeout(timeout)
         sock.sendall((f"OPTIONS {url} RTSP/1.0\r\nCSeq: 1\r\n"
                       f"User-Agent: rk3588-console/1.0\r\n\r\n").encode())
+        reset_err = ""
         try:
             resp = sock.recv(256)
         except socket.timeout:
             resp = b""
+        except OSError as e:
+            # ★ 对端【硬断】连接(收到 OPTIONS 就 RST)时 recv 抛的是
+            #   ConnectionResetError —— 它是 OSError 的子类, 不是 socket.timeout。
+            #   以前这里只接 socket.timeout, 异常会直接抛出去, 有两个后果:
+            #     ① main() 里的首次探测没有 try 保护 -> 整个控制台起不来,
+            #        systemd 反复重启(现场表现为"服务起不来", 根因却是
+            #        某个端口把连接 RESET 了);
+            #     ② RtspSource._run() 里 15 秒重探的那一次 -> 后台线程直接死,
+            #        从此再也不重连(画面永远停在"连接中")。
+            #   这两处都属于"对端行为", 不该让控制台自己崩。
+            resp = b""
+            reset_err = f"{type(e).__name__}: {e}"
         if resp.startswith(b"RTSP/"):
             res["rtsp_ok"] = True
             res["ok"] = True
             res["error"] = ""
             res["detail"] = resp.split(b"\r\n")[0].decode("utf-8", "replace")
+        elif reset_err:
+            res["error"] = "端口通，但对端中断了连接"
+            res["detail"] = reset_err
         elif not resp:
             res["error"] = "端口通，但 RTSP 无响应"
             res["detail"] = ("TCP 握手成功, 但 OPTIONS 没回包 —— "
@@ -614,12 +637,15 @@ class RtspSource:
                 self._changed.clear()
                 continue
             # ★★ 2026-11-27: 连不上就别去反复敲 OpenCV 的门。
-            #   现场那条链路早就不是 8554 了(那是 MP4 回放时代的地址),
+            #   当时现场那条链路早就不是 8554 了(那是 MP4 回放时代的地址),
             #   而 DEFAULT_RTSP 还指着它 —— 于是控制台一启动就在后台线程里
             #   死循环重连, 终端一直刷 "[web] 视频源 ... 断开"。
             #   改成: 先做一次【TCP 探测】(复用 probe_rtsp), 连不上就
             #   进入 unreachable 状态并安静地等 —— 等用户改地址, 或等 15 秒
             #   再探一次。既不刷屏, 也不影响页面其它功能。
+            # ★ C16(2026-12-01): DEFAULT_RTSP 已改成现网中继 8555/live,
+            #   上面那段"默认值指着死地址"的成因已经消失; 15 秒重探的行为
+            #   本身保留 —— 现场相机重启后仍要能自动恢复。
             probe = probe_rtsp(url, timeout=PROBE_TIMEOUT)
             if not probe.get("tcp_ok"):
                 detail = probe.get("detail") or probe.get("error") or "连不上"
@@ -1948,12 +1974,13 @@ PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="srcrow" style="margin-top:8px">
           <span class="meta">快捷填入:</span>
-          <button class="presetbtn" data-url="rtsp://127.0.0.1:8554/camera1">本地回放</button>
+          <button class="presetbtn" data-url="rtsp://127.0.0.1:8555/live">本机中继</button>
           <button class="presetbtn" data-url="rtsp://192.168.8.200:8557/h264">真实相机</button>
         </div>
         <div class="srchint">
-          <b>手动填入 RTSP 地址</b>(默认是板子上的本地回放服务,
-          <code>scripts/rtsp_replay_server.py</code> 把本地视频当摄像头推出来)——
+          <b>手动填入 RTSP 地址</b>(默认是板子上的本地中继
+          <code>scripts/rtsp_fanout_server.py</code>, 监听 <code>127.0.0.1:8555/live</code>,
+          生产 4 路就拉它)——
           换真相机或路由器换网段时, 在这里填最新地址:
           先点【测试连接】, <b>1.5 秒</b>内就知道通不通
           (不通直接红字"IP 或端口不可达"), 通了再点【应用】。
@@ -2968,6 +2995,45 @@ def is_sensitive_path(path: str) -> bool:
 # 入口
 # ===========================================================================
 
+
+def setup_video_source(no_video: bool, rtsp_url: str, persist: bool = False) -> None:
+    """按 --no-video 决定要不要拉视频流(生产默认就是不要)。
+
+    ★ 为什么单独抽成函数(2026-12-01, C16):
+      这段是"生产默认不拉流"这条承诺的【唯一实现点】, 以前它埋在 main() 里,
+      想验证"控制台起来后一个 TCP 包都不发"就只能真起一个进程 ——
+      而真起进程会连 MQTT、跑 gate_health.sh、往生产 rtsp.json 落盘。
+      抽出来之后, 单测可以在【进程内】直接调用它, 零副作用。
+
+    ★ no_video=True 时的承诺: 【零 TCP 建连 + 没有后台拉流线程】。
+      做法不是"不调 start()"(靠缺席来保证, 太脆), 而是 stop() 置位
+      _stop 事件 —— 那个线程就算被别处的代码 start() 起来也会立刻退出,
+      于是"不连"是【性质】而不是【巧合】。
+      (rk-web-console.service 的生产默认就是 --no-video:
+       OpenCV 拉流占 CPU, 画面由中枢的"实景抓拍"按需抓帧提供。)
+    """
+    if no_video:
+        SOURCE.stop()
+        SOURCE.set_url("")
+        print("[web] --no-video: 已关闭视频拉流(控制台只做监控/配置)", flush=True)
+        return
+
+    SOURCE.start()
+    SOURCE.set_url(rtsp_url)
+    if persist:
+        save_rtsp_config(RTSP_CONFIG_FILE, rtsp_url)
+    # ★ 启动时先探一次: 探不通就【不启动拉流线程】(线程内部也会再探,
+    #   但这里先告诉人一声, 免得以为"页面坏了")。
+    probe = probe_rtsp(rtsp_url, timeout=PROBE_TIMEOUT)
+    if probe.get("tcp_ok"):
+        print(f"[web] 视频源: {rtsp_url}  (OpenCV 预览: "
+              f"{'有' if HAVE_CV2 else '无(只能测连通性)'})", flush=True)
+    else:
+        print(f"[web] 视频源: {rtsp_url} —— {probe.get('host')}:"
+              f"{probe.get('port')} 不可达({probe.get('detail') or probe.get('error')})。"
+              f"不拉流, 不刷屏; 页面上改地址即可自动恢复。", flush=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="192.168.8.21", help="MQTT broker 地址")
@@ -3063,25 +3129,9 @@ def main() -> int:
 
     # ---- 视频源: 命令行 > 上次保存的 > 默认地址 ----
     rtsp_url = args.rtsp.strip() or load_rtsp_config(RTSP_CONFIG_FILE) or DEFAULT_RTSP
-    if args.no_video:
-        # ★ 明确不要视频: 连都不去连, 更不会有后台线程刷屏。
-        SOURCE.set_url("")
-        print("[web] --no-video: 已关闭视频拉流(控制台只做监控/配置)", flush=True)
-    else:
-        SOURCE.start()
-        SOURCE.set_url(rtsp_url)
-        if not args.rtsp and not load_rtsp_config(RTSP_CONFIG_FILE):
-            save_rtsp_config(RTSP_CONFIG_FILE, rtsp_url)
-        # ★ 启动时先探一次: 探不通就【不启动拉流线程】(线程内部也会再探,
-        #   但这里先告诉人一声, 免得以为"页面坏了")。
-        probe = probe_rtsp(rtsp_url, timeout=PROBE_TIMEOUT)
-        if probe.get("tcp_ok"):
-            print(f"[web] 视频源: {rtsp_url}  (OpenCV 预览: "
-                  f"{'有' if HAVE_CV2 else '无(只能测连通性)'})", flush=True)
-        else:
-            print(f"[web] 视频源: {rtsp_url} —— {probe.get('host')}:"
-                  f"{probe.get('port')} 不可达({probe.get('detail') or probe.get('error')})。"
-                  f"不拉流, 不刷屏; 页面上改地址即可自动恢复。", flush=True)
+    # 只有"命令行没给 + 之前也没存过"时, 才把默认地址落盘(别覆盖人家手填的)
+    persist = (not args.rtsp) and (not load_rtsp_config(RTSP_CONFIG_FILE))
+    setup_video_source(args.no_video, rtsp_url, persist=persist)
 
     client = MqttClient(args.host, args.port, f"{args.sn}-web")
     Handler.client = client
