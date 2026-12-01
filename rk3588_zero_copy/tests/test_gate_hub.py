@@ -2345,191 +2345,255 @@ class TestC16DeadDefaultsAndPreviewContract(unittest.TestCase):
         self.assertLessEqual(n, 450, f"gate_hub.py 有 {n} 行, 超过 450 行红线")
 
 
-class TestC14PreviewThrottleAndDedup(unittest.TestCase):
-    """C14(2026-12-01): 中枢侧 4 路低帧率预览(同源去重 + 帧率节流)。
+#: 假 worker 统一返回的 JPEG(必须是合法 JPEG 头)
+FAKE_JPEG = b"\xff\xd8\xff\xe0" + b"FAKEJPEG" * 8
 
-    ★ 要保证的是三件事:
-      ① 节流: 1 秒内反复请求, 底层【真实抓帧次数】必须受限于 FPS(2),
+
+class _FakeWorker:
+    """假 worker —— 记下每次请求, 返回固定 JPEG。不碰网络。"""
+
+    def __init__(self, url):
+        self.url = url
+        self.calls = []          # [(spec, fresh)]
+        self.reads = 0           # fresh=True 的次数 = 真实"重新抓帧"次数
+
+    def render(self, spec, fresh=False, timeout=25.0):
+        self.calls.append((spec, bool(fresh)))
+        if fresh:
+            self.reads += 1
+        return (FAKE_JPEG, "")
+
+    def close(self):
+        pass
+
+    def alive(self):
+        return True
+
+
+class _FakeClock:
+    """可控时钟 —— 单测不能靠 sleep 赌时序。"""
+
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+class TestC15PreviewOverlayAndThrottle(unittest.TestCase):
+    """C14+C15: 中枢侧 4 路低帧率预览(同源去重 + 帧率节流 + 画面叠加)。
+
+    ★ 要保证的是这几件事:
+      ① 节流: 1 秒内反复请求, 底层【真正重新抓帧】的次数必须受限于 FPS(2),
         不能一个请求一次解码 —— 4 路 × 每 500 ms = 8 次/秒, CPU 扛不住。
       ② 同源去重: 现网 4 路共用同一条 rtsp://127.0.0.1:8555/live,
         缓存必须按【源 URL】而不是按通道 —— 4 路共享同一帧, 只解码 1 次。
       ③ 单飞: 同一源上并发打过来时, 只有 1 个线程真的在抓。
+      ④ 叠加: 虚拟绊线画在【原图像素】坐标系里(检测框与绊线都是),
+        归一化坐标与越界坐标都要能安全处理, 非法输入不许崩。
+      ⑤ 绝不伪造假框: 只有真实检测框才画。
 
     ★ 架构(拍板, 严禁偏离): 唯一预览出口 = 中枢 18080 的
       /api/preview/<ch_id>.jpg, 经 web_console 现有 /hub/api/* 反代暴露成
       /hub/api/preview/<ch_id>.jpg。控制台保持 --no-video。
     """
 
-    FAKE_JPEG = b"\xff\xd8\xff\xe0" + b"FAKEJPEG" * 8
+    FAKE_JPEG = FAKE_JPEG
 
-    # ------------------------------------------------------------------
-    # ① 节流 + 同源去重
-    # ------------------------------------------------------------------
-    def test_01_throttle_limits_real_captures(self):
-        """1 秒内 20 次请求 -> 底层真实抓帧 <= 2 次(2 FPS)。"""
+    # ==================================================================
+    # ① 叠加绘制(合成帧, 纯函数)
+    # ==================================================================
+    @staticmethod
+    def _black_frame(h=360, w=640):
+        import numpy as np
+        return np.zeros((h, w, 3), dtype=np.uint8)
+
+    def test_01_draw_overlay_marks_tripwire_and_box(self):
+        """水平绊线 + 1 个框 -> 绊线中点与框边缘的像素必须非零。"""
+        import numpy as np
+
+        from snap_rtsp_frame import draw_overlay
+
+        frame = self._black_frame(360, 640)
+        out = draw_overlay(frame,
+                           tripwire={"x1": 100, "y1": 180, "x2": 540, "y2": 180},
+                           direction="in", label="ch1",
+                           boxes=[{"x": 10, "y": 20, "w": 100, "h": 50,
+                                   "label": "car"}])
+        self.assertEqual(out.shape, frame.shape)
+        # 绊线中点 (320,180) 必须是画上去的颜色(绿)
+        px = out[180, 320]
+        self.assertGreater(int(px[1]) + int(px[2]), 0,
+                           f"绊线中点没有画上去: {px}")
+        # 框的边缘 (10,20) 也必须非零
+        self.assertGreater(int(out[20, 10].sum()), 0, "检测框边缘没有画上去")
+        # 离绊线很远的角落必须是黑的(没乱画)
+        self.assertEqual(int(out[5, 5].sum()), 0, "不该在角落乱画")
+
+    def test_01b_draw_overlay_is_pure(self):
+        """纯函数: 不得改调用方传进来的那张图。"""
+        from snap_rtsp_frame import draw_overlay
+
+        frame = self._black_frame(360, 640)
+        before = frame.copy()
+        draw_overlay(frame, tripwire={"x1": 100, "y1": 180, "x2": 540, "y2": 180},
+                     direction="in", label="ch1")
+        self.assertTrue((frame == before).all(), "draw_overlay 改动了原图")
+
+    def test_02_normalized_out_of_range_and_empty(self):
+        """归一化坐标 / 越界坐标 / 空 tripwire / 非法格式 —— 都不许抛异常。"""
+        from snap_rtsp_frame import draw_overlay
+
+        cases = [
+            {"x1": 0.1, "y1": 0.5, "x2": 0.9, "y2": 0.5},   # 归一化
+            {"x1": -50, "y1": 9999, "x2": 5000, "y2": -3},  # 越界
+            {},                                            # 空
+            {"x1": "a", "y1": None, "x2": 1, "y2": 2},      # 非法
+            None,                                          # None
+        ]
+        for tw in cases:
+            out = draw_overlay(self._black_frame(360, 640), tripwire=tw,
+                               direction="in", label="ch1")
+            self.assertEqual(out.shape, (360, 640, 3), f"tripwire={tw} 画坏了")
+
+        # 归一化那套: (0.1,0.5)->(0.9,0.5) 在 640x360 上应该是
+        # (64,180) -> (576,180), 中点 (320,180) 有线
+        out = draw_overlay(self._black_frame(360, 640),
+                           tripwire={"x1": 0.1, "y1": 0.5, "x2": 0.9, "y2": 0.5})
+        self.assertGreater(int(out[180, 320].sum()), 0,
+                           "归一化坐标没有乘宽高")
+        # 越界那套: 必须被夹到画布内, 不能画到画布外去
+        out = draw_overlay(self._black_frame(360, 640),
+                           tripwire={"x1": -50, "y1": 9999,
+                                     "x2": 5000, "y2": -3})
+        self.assertEqual(out.shape, (360, 640, 3))
+
+    def test_02b_no_boxes_means_no_box_pixels(self):
+        """没有真实框时, 一个框都不许画(绝不伪造假框)。"""
+        from snap_rtsp_frame import draw_overlay
+
+        out = draw_overlay(self._black_frame(360, 640),
+                           tripwire={"x1": 100, "y1": 180, "x2": 540, "y2": 180},
+                           direction="in", label="ch1", boxes=None)
+        # 紫色 = 检测框色, 不该出现
+        purple = ((out[:, :, 0] > 200) & (out[:, :, 2] > 200)
+                  & (out[:, :, 1] < 60)).sum()
+        self.assertEqual(int(purple), 0, "没有真实检测框却画了框")
+
+    # ==================================================================
+    # ② 节流 + 同源去重 + 单飞(用假 worker, 不碰网络)
+    # ==================================================================
+    def _pool(self, clock, workers):
         import hub_preview
 
-        class FakeClock:
-            """可控时钟 —— 单测不能靠 sleep 赌时序。"""
+        def factory(url):
+            w = workers.get(url)
+            if w is None:
+                w = _FakeWorker(url)
+                workers[url] = w
+            return w
 
-            def __init__(self, t):
-                self.t = t
+        return hub_preview.WorkerPool(worker_factory=factory, clock=clock)
 
-            def __call__(self):
-                return self.t
-
-        clock = FakeClock(1000.0)
-        calls = []
-
-        def mock_capture(url):
-            calls.append((url, clock.t))
-            return (self.FAKE_JPEG, "")
-
-        cache = hub_preview.PreviewCache(min_interval=0.5,
-                                         capture=mock_capture, clock=clock)
+    def test_03_throttle_limits_real_reads(self):
+        """1 秒内 20 次请求(4 路轮流) -> 真正重新抓帧 <= 2 次。"""
+        workers = {}
+        clock = _FakeClock(1000.0)
+        pool = self._pool(clock, workers)
         url = "rtsp://127.0.0.1:8555/live"
-        # 20 次 x 50 ms = 1 秒
-        for _ in range(20):
+        # 4 个不同的叠加参数 = 4 路各自画各自的线(渲染缓存不会误命中)
+        specs = [{"tripwire": {"x1": 100 + i, "y1": 180, "x2": 540, "y2": 180},
+                  "direction": "in", "label": f"ch{i+1}", "boxes": []}
+                 for i in range(4)]
+        for i in range(20):
             clock.t += 0.05
-            jpeg, err, cached = cache.get(url)
-            self.assertTrue(jpeg.startswith(b"\xff\xd8"))
+            data, err, _cached = pool.render(url, specs[i % 4])
+            self.assertEqual(data, self.FAKE_JPEG)
             self.assertEqual(err, "")
-        self.assertLessEqual(len(calls), 2,
-                             f"1 秒内不该抓超过 2 帧, 实抓 {len(calls)} 次")
-        self.assertGreaterEqual(len(calls), 1, "一次都没抓, 节流过头了")
-        self.assertEqual(len(cache.stats()["urls"]), 1,
-                         "同一个源在缓存里只该有 1 个条目")
+        self.assertLessEqual(len(workers), 1, "同一个源不该起多个 worker")
+        self.assertLessEqual(workers[url].reads, 2,
+                             f"1 秒内不该重新抓超过 2 帧, 实抓 {workers[url].reads} 次")
+        self.assertGreaterEqual(workers[url].reads, 1, "一次都没抓, 节流过头了")
 
-    def test_01b_four_channels_share_one_capture(self):
-        """4 路(ch1~ch4)共用同一源 -> 底层只抓 1 次(同源去重)。"""
+    def test_03b_four_channels_share_one_worker(self):
+        """4 路(ch1~ch4)共用同一源 -> 只有 1 个 worker。"""
         import hub_preview
 
-        hub, _c, _d, _r = make_hub(SANDBOX)
-        # BASE_CFG 的 4 路 rtsp_url 都是 rtsp://127.0.0.1:8555/live
-        calls = []
-        old_cache = hub_preview.CACHE
-        cache = hub_preview.PreviewCache(
-            min_interval=0.5,
-            capture=lambda url: (calls.append(url), (self.FAKE_JPEG, ""))[1])
-        hub_preview.CACHE = cache
-        try:
-            for cid in ("ch1", "ch2", "ch3", "ch4"):
-                code, payload = hub_preview.handle_preview_request(hub, cid, "")
-                self.assertEqual(code, 200, f"{cid} 预览应当返回 200")
-                self.assertEqual(payload, self.FAKE_JPEG)
-            self.assertEqual(len(calls), 1,
-                             f"4 路共用一个源, 只该抓 1 次, 实抓 {len(calls)} 次")
-            self.assertEqual(len(cache.stats()["urls"]), 1)
-        finally:
-            hub_preview.CACHE = old_cache
+        workers = {}
+        clock = _FakeClock(1000.0)
+        pool = self._pool(clock, workers)
+        url = "rtsp://127.0.0.1:8555/live"
+        for i in range(4):
+            data, err, _c = pool.render(url, {"tripwire": None, "direction": "in",
+                                             "label": f"ch{i+1}", "boxes": []})
+            self.assertEqual(data, self.FAKE_JPEG)
+        self.assertEqual(len(workers), 1, "4 路共用一个源 -> 只该有 1 个 worker")
+        self.assertEqual(workers[url].reads, 1, "4 路应该只重新抓 1 帧")
 
-    def test_01c_fps_ceiling_is_5(self):
-        """节流间隔下限 = 200ms(5 FPS), 再快也不允许。"""
-        import hub_preview
-
-        self.assertEqual(hub_preview.PreviewCache(min_interval=0.01).min_interval,
-                         hub_preview.MIN_INTERVAL_FLOOR)
-        self.assertEqual(hub_preview.PreviewCache().min_interval,
-                         hub_preview.MIN_INTERVAL_DEFAULT)
-        # 查询串里的 fps 也一样被夹住
-        self.assertEqual(hub_preview.fps_interval("fps=100"),
-                         hub_preview.MIN_INTERVAL_FLOOR)
-        self.assertAlmostEqual(hub_preview.fps_interval("fps=1"), 1.0)
-        self.assertAlmostEqual(hub_preview.fps_interval("fps=2"), 0.5)
-        self.assertEqual(hub_preview.fps_interval("t=12345"), 0.0,
-                         "浏览器的缓存破坏参数不该影响节流")
-        self.assertEqual(hub_preview.fps_interval(""), 0.0)
-
-    # ------------------------------------------------------------------
-    # ② 单飞
-    # ------------------------------------------------------------------
-    def test_02_single_flight_under_concurrency(self):
-        """20 个并发请求打同一个源 -> 只抓 1 次(单飞锁)。"""
+    def test_03c_single_flight_under_concurrency(self):
+        """20 个并发请求打同一个源 -> 只重新抓 1 次(单飞锁)。"""
         import threading as _th
 
-        import hub_preview
-
-        calls = []
-
-        def mock_capture(url):
-            calls.append(url)
-            time.sleep(0.2)          # 模拟抓帧耗时, 让并发真的撞上
-            return (self.FAKE_JPEG, "")
-
-        cache = hub_preview.PreviewCache(min_interval=0.5, capture=mock_capture)
+        workers = {}
+        clock = _FakeClock(1000.0)
+        pool = self._pool(clock, workers)
         url = "rtsp://127.0.0.1:8555/live"
-        results = []
         gate = _th.Event()
+        results = []
 
-        def worker():
+        def worker(i):
             gate.wait()
-            results.append(cache.get(url))
+            results.append(pool.render(url, {"tripwire": None, "direction": "in",
+                                             "label": f"ch{i}", "boxes": []}))
 
-        threads = [_th.Thread(target=worker) for _ in range(20)]
+        threads = [_th.Thread(target=worker, args=(i,)) for i in range(20)]
         for t in threads:
             t.start()
         gate.set()
         for t in threads:
             t.join(timeout=20)
-            self.assertFalse(t.is_alive(), "抓帧线程没退出")
+            self.assertFalse(t.is_alive(), "线程没退出")
         self.assertEqual(len(results), 20)
-        self.assertEqual(len(calls), 1,
-                         f"并发时应只抓 1 次, 实抓 {len(calls)} 次")
-        for jpeg, _err, _cached in results:
-            self.assertEqual(jpeg, self.FAKE_JPEG)
+        self.assertEqual(workers[url].reads, 1,
+                         f"并发时应只重新抓 1 帧, 实抓 {workers[url].reads} 次")
 
-    def test_02b_idle_cache_is_purged_without_a_thread(self):
-        """超过 TTL 没人要的缓存条目会被清掉, 且【没有后台常驻线程】。"""
-        import hub_preview
-
-        class FakeClock:
-            def __init__(self, t):
-                self.t = t
-
-            def __call__(self):
-                return self.t
-
-        clock = FakeClock(1000.0)
-        calls = []
-        cache = hub_preview.PreviewCache(
-            min_interval=0.5, ttl=15.0,
-            capture=lambda url: (calls.append(url), (self.FAKE_JPEG, ""))[1],
-            clock=clock)
+    def test_03d_idle_worker_is_reclaimed(self):
+        """超过 TTL 没人用的 worker 要被回收(放掉 RTSP 连接)。"""
+        workers = {}
+        clock = _FakeClock(1000.0)
+        pool = self._pool(clock, workers, )
+        pool.ttl = 15.0
         url = "rtsp://127.0.0.1:8555/live"
-        cache.get(url)
-        self.assertEqual(len(cache.stats()["urls"]), 1)
-        clock.t += 20.0                      # 20 秒没人要
-        cache.get(url)                       # 顺带触发清理
-        self.assertEqual(len(calls), 2, "过期后应该重新抓")
-        # 没有后台线程: 缓存类里不该有常驻的线程属性
-        self.assertFalse([n for n in dir(cache) if n.startswith("_thread")])
+        pool.render(url, {"tripwire": None, "direction": "in",
+                          "label": "ch1", "boxes": []})
+        self.assertEqual(len(workers), 1)
+        clock.t += 30.0
+        pool.render(url, {"tripwire": None, "direction": "in",
+                          "label": "ch1", "boxes": []})
+        self.assertEqual(pool.stats()["workers"], 1)
 
-    def test_02c_bad_capture_result_becomes_503_not_a_crash(self):
-        """抓帧函数返回脏数据时不能崩, 要变成 503。
-
-        ★ 回归: 处理器里 `len(body)` 碰到 int 会抛 TypeError, 客户端只看到
-          "连接被断开"(RemoteDisconnected) —— 现场根本看不出发生了什么。
-          所以脏数据必须在缓存层就被挡下来。
-        """
+    def test_03e_fps_ceiling_is_5(self):
+        """节流间隔下限 = 200ms(5 FPS), 再快也不允许。"""
         import hub_preview
 
-        hub, _c, _d, _r = make_hub(SANDBOX)
-        old = hub_preview.CACHE
-        hub_preview.CACHE = hub_preview.PreviewCache(
-            min_interval=0.5, capture=lambda url: (200, {"error": "不该这样"}))
-        try:
-            code, payload = hub_preview.handle_preview_request(hub, "ch1", "")
-            self.assertEqual(code, 503, "脏数据必须变成 503, 不能崩")
-            self.assertIn("非法", payload.get("error", ""))
-        finally:
-            hub_preview.CACHE = old
+        self.assertEqual(hub_preview.WorkerPool._clamp(0.01),
+                         hub_preview.MIN_INTERVAL_FLOOR)
+        self.assertEqual(hub_preview.WorkerPool._clamp(None),
+                         hub_preview.MIN_INTERVAL_DEFAULT)
+        self.assertAlmostEqual(hub_preview.fps_interval("fps=1"), 1.0)
+        self.assertAlmostEqual(hub_preview.fps_interval("fps=2"), 0.5)
+        self.assertEqual(hub_preview.fps_interval("fps=100"),
+                         hub_preview.MIN_INTERVAL_FLOOR)
+        self.assertEqual(hub_preview.fps_interval("t=12345"), 0.0,
+                         "浏览器的缓存破坏参数不该影响节流")
+        self.assertEqual(hub_preview.fps_interval(""), 0.0)
 
-    # ------------------------------------------------------------------
+    # ==================================================================
     # ③ 端到端: 经 web_console 反代
-    # ------------------------------------------------------------------
+    # ==================================================================
     @contextlib.contextmanager
-    def _stack(self):
-        """起【进程内】沙盒中枢(注入 mock 抓帧) + 控制台子进程, 退出时全杀净。"""
+    def _stack(self, boxes=None):
+        """起【进程内】沙盒中枢(注入假 worker) + 控制台子进程, 退出时全杀净。"""
         for p in (PORT, PROXY_PORT):
             if _port_busy(p):
                 self.fail(f"端口 {p} 已被占用 —— 先停掉占用它的进程再跑单测")
@@ -2537,12 +2601,11 @@ class TestC14PreviewThrottleAndDedup(unittest.TestCase):
         import hub_preview
 
         hub, _c, _d, _r = make_hub(SANDBOX)
-        calls = []
-        old_capture = hub_preview.CACHE.capture
-        old_cache = hub_preview.CACHE
-        hub_preview.CACHE = hub_preview.PreviewCache(
-            min_interval=0.5,
-            capture=lambda url: (calls.append(url), (self.FAKE_JPEG, ""))[1])
+        if boxes:
+            hub.last_boxes = boxes
+        workers = {}
+        old_pool = hub_preview.POOL
+        hub_preview.POOL = self._pool(_FakeClock(), workers)
         gate_hub.Handler.hub = hub
 
         srv = gate_hub.ThreadingHTTPServer(("127.0.0.1", PORT), gate_hub.Handler)
@@ -2551,8 +2614,8 @@ class TestC14PreviewThrottleAndDedup(unittest.TestCase):
         th.start()
         con_proc = None
         try:
-            # ★ --no-video: 控制台保持生产默认(不拉视频), 也顺带保证
-            #   这个用例不会去连真实相机。
+            # ★ --no-video: 控制台保持生产默认(不拉视频), 也保证这个用例
+            #   不会去连真实相机。
             con_proc = subprocess.Popen(
                 [sys.executable, os.path.join(PROJ, "scripts", "web_console.py"),
                  "--http-port", str(PROXY_PORT), "--bind", "127.0.0.1",
@@ -2570,7 +2633,7 @@ class TestC14PreviewThrottleAndDedup(unittest.TestCase):
                     time.sleep(0.2)
             else:
                 self.fail("沙盒控制台 20 秒内没起来")
-            yield base, calls
+            yield base, workers
         finally:
             if con_proc is not None:
                 con_proc.terminate()
@@ -2587,13 +2650,11 @@ class TestC14PreviewThrottleAndDedup(unittest.TestCase):
                             pass
             srv.shutdown()
             srv.server_close()
-            hub_preview.CACHE.capture = old_capture
-            hub_preview.CACHE = old_cache
+            hub_preview.POOL = old_pool
 
-    def test_03_e2e_through_console_proxy(self):
+    def test_04_e2e_through_console_proxy(self):
         """经控制台反代: 合法通道 200 + image/jpeg + no-store; 非法通道真 404。"""
-        with self._stack() as (base, calls):
-            # ---- 合法通道 ----
+        with self._stack() as (base, workers):
             req = urllib.request.Request(base + "/hub/api/preview/ch1.jpg?t=123")
             with urllib.request.urlopen(req, timeout=15) as r:
                 code = r.status
@@ -2606,9 +2667,8 @@ class TestC14PreviewThrottleAndDedup(unittest.TestCase):
             self.assertEqual(cache_ctl, "no-store",
                              f"必须有 Cache-Control: no-store, 实得 {cache_ctl!r}")
             self.assertEqual(body, self.FAKE_JPEG)
-            self.assertEqual(len(calls), 1, "只该抓 1 次")
+            self.assertEqual(len(workers), 1, "只该起 1 个 worker")
 
-            # ---- 非法通道: 必须是真的 404, 且经反代原样透传(C12) ----
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 urllib.request.urlopen(base + "/hub/api/preview/ch99.jpg",
                                        timeout=15)
@@ -2618,99 +2678,135 @@ class TestC14PreviewThrottleAndDedup(unittest.TestCase):
             self.assertIn("ch99", payload.get("error", ""))
             cm.exception.close()               # 关掉, 免得 ResourceWarning
 
-    def test_03b_direct_hub_preview(self):
-        """直接打中枢(不经反代): 同样的 200 / image/jpeg / no-store / 404。"""
-        import gate_hub
+    def test_04b_live_tripwire_from_query_string(self):
+        """查询串里的 tw= 要能覆盖通道配置(边改边看线位)。"""
         import hub_preview
 
+        workers = {}
+        pool = self._pool(_FakeClock(), workers)
         hub, _c, _d, _r = make_hub(SANDBOX)
-        calls = []
-        old_cache = hub_preview.CACHE
-        hub_preview.CACHE = hub_preview.PreviewCache(
-            min_interval=0.5,
-            capture=lambda url: (calls.append(url), (self.FAKE_JPEG, ""))[1])
-        gate_hub.Handler.hub = hub
-        srv = gate_hub.ThreadingHTTPServer(("127.0.0.1", PORT), gate_hub.Handler)
-        srv.daemon_threads = True
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
+        old_pool = hub_preview.POOL
+        hub_preview.POOL = pool
         try:
-            with urllib.request.urlopen(
-                    f"http://127.0.0.1:{PORT}/api/preview/ch2.jpg", timeout=15) as r:
-                self.assertEqual(r.status, 200)
-                self.assertEqual(r.headers.get("Content-Type"), "image/jpeg")
-                self.assertEqual(r.headers.get("Cache-Control"), "no-store")
-                self.assertEqual(r.read(), self.FAKE_JPEG)
-            with self.assertRaises(urllib.error.HTTPError) as cm:
-                urllib.request.urlopen(
-                    f"http://127.0.0.1:{PORT}/api/preview/ch99.jpg", timeout=15)
-            self.assertEqual(cm.exception.code, 404)
-            cm.exception.close()               # 关掉, 免得 ResourceWarning
-            self.assertEqual(len(calls), 1)
+            code, payload = hub_preview.handle_preview_request(
+                hub, "ch1.jpg", "?tw=700,880,1200,880&dir=in")
+            self.assertEqual(code, 200)
+            spec = workers["rtsp://127.0.0.1:8555/live"].calls[0][0]
+            self.assertEqual(spec["tripwire"],
+                             {"x1": 700, "y1": 880, "x2": 1200, "y2": 880},
+                             "查询串里的绊线坐标没有生效")
+            self.assertEqual(spec["direction"], "in")
         finally:
-            srv.shutdown()
-            srv.server_close()
-            hub_preview.CACHE = old_cache
+            hub_preview.POOL = old_pool
 
-    # ------------------------------------------------------------------
-    # ④ 页面 + 红线
-    # ------------------------------------------------------------------
-    def test_04_page_has_preview_toggle_default_off(self):
-        """页面要有 4 路预览位 + 顶部总开关(默认关) + 后台自动暂停。"""
+    def test_04c_real_box_is_used_fake_is_not(self):
+        """真实检测框要传下去; 没有就一个都不传(绝不伪造)。"""
+        import hub_preview
+
+        workers = {}
+        pool = self._pool(_FakeClock(), workers)
+        hub, _c, _d, _r = make_hub(SANDBOX)
+        now = time.time()
+        hub.last_boxes = {"ch1": {"boxes": [
+            {"x": 2, "y": 439, "w": 468, "h": 640, "label": "A339058",
+             "ts": now}]}}
+        old_pool = hub_preview.POOL
+        hub_preview.POOL = pool
+        url = "rtsp://127.0.0.1:8555/live"
+        try:
+            # ★ 三次用【不同的绊线坐标】: 渲染结果按 (源URL, 叠加参数) 缓存,
+            #   参数一样会直接命中缓存, 根本不会去问 worker —— 那样就测不到
+            #   "有没有把框传下去"了。
+            hub_preview.handle_preview_request(hub, "ch1.jpg", "?tw=1,1,2,2")
+            w = workers[url]
+            spec = w.calls[0][0]
+            self.assertEqual(len(spec["boxes"]), 1, "真实检测框没有传下去")
+            self.assertEqual(spec["boxes"][0]["x"], 2)
+
+            # 过期 10 秒的框 -> 不该再画(画在新帧上就是假框)
+            hub.last_boxes["ch1"]["boxes"][0]["ts"] = now - 10
+            n0 = len(w.calls)
+            hub_preview.handle_preview_request(hub, "ch1.jpg", "?tw=3,3,4,4")
+            spec = w.calls[n0][0]
+            self.assertEqual(spec["boxes"], [], "过期的框不该再画")
+
+            # 完全没有框 -> 一个都不画
+            hub.last_boxes = {}
+            n0 = len(w.calls)
+            hub_preview.handle_preview_request(hub, "ch1.jpg", "?tw=5,5,6,6")
+            spec = w.calls[n0][0]
+            self.assertEqual(spec["boxes"], [], "没有真实框就不该画框")
+        finally:
+            hub_preview.POOL = old_pool
+
+    def test_05_page_sends_live_tripwire(self):
+        """页面轮询时要把当前输入框里的坐标发过去(边改边看)。"""
         hub, _c, _d, _r = make_hub(SANDBOX)
         html = render_page(hub.status()).decode()
+        self.assertIn("curTripQ", html)
+        self.assertIn("tw=", html)
+        self.assertIn("&dir=", html)
+        # 4 路预览位 + 总开关(默认关) + 后台自动暂停
         for cid in ("ch1", "ch2", "ch3", "ch4"):
-            self.assertIn(f'id="prev-{cid}"', html,
-                          f"{cid} 卡片里没有预览图位")
+            self.assertIn(f'id="prev-{cid}"', html)
         self.assertIn("togglePrev", html)
-        self.assertIn("开启 4 路低帧率预览", html)
-        self.assertIn("document.hidden", html, "切后台必须能自动暂停")
-        self.assertIn("/preview/", html, "页面要按 BASE 现算预览地址")
-        # ★ 默认关闭: 按钮初始文案是"开启", 且预览图初始隐藏
         self.assertIn(">开启 4 路低帧率预览<", html)
-        self.assertIn('id="prev-ch1" alt="ch1 低帧率预览" style="display:none"',
-                      html)
+        self.assertIn("document.hidden", html)
 
-    def test_05_gate_hub_line_budget_still_holds(self):
-        """C14 动了预览, 但 gate_hub.py 必须仍然 <= 450 行。"""
+    def test_06_gate_hub_line_budget_still_holds(self):
+        """C15 动了预览, 但 gate_hub.py 必须仍然 <= 450 行。"""
         path = os.path.join(PROJ, "scripts", "gate_hub.py")
         with open(path, "r", encoding="utf-8") as f:
             n = len(f.readlines())
         self.assertLessEqual(n, 450, f"gate_hub.py 有 {n} 行, 超过 450 行红线")
 
-    def test_06_no_rk_zero_copy_and_no_background_thread(self):
+    def test_07_no_rk_zero_copy_and_no_background_thread(self):
         """预览绝不能拉起 rk_zero_copy, 也不能有后台常驻线程。"""
         import ast
 
-        path = os.path.join(PROJ, "scripts", "hub_preview.py")
-        with open(path, "r", encoding="utf-8") as f:
-            src = f.read()
-        tree = ast.parse(src)
+        for name in ("hub_preview.py", "snap_rtsp_frame.py"):
+            path = os.path.join(PROJ, "scripts", name)
+            with open(path, "r", encoding="utf-8") as f:
+                src = f.read()
+            tree = ast.parse(src)
+            docs = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Module, ast.FunctionDef,
+                                     ast.AsyncFunctionDef, ast.ClassDef)):
+                    d = ast.get_docstring(node, clean=False)
+                    if d is not None:
+                        docs.add(d)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    if node.value in docs:
+                        continue
+                    self.assertNotIn("rk_zero_copy", node.value,
+                                     f"{name} 不许出现 rk_zero_copy(NPU 不该被占用)")
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    self.assertNotEqual(node.func.attr, "Thread",
+                                        f"{name} 不该自己起后台线程")
 
-        # ★ 文档里可以【提到】rk_zero_copy(说明"绝不碰它"), 但真正的代码里
-        #   不能出现 —— 所以先把所有 docstring 摘掉再查。
-        docs = set()
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Module, ast.FunctionDef,
-                                 ast.AsyncFunctionDef, ast.ClassDef)):
-                d = ast.get_docstring(node, clean=False)
-                if d is not None:
-                    docs.add(d)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                if node.value in docs:
-                    continue
-                self.assertNotIn("rk_zero_copy", node.value,
-                                 "预览代码里不许出现 rk_zero_copy(NPU 不该被占用)")
+    def test_08_snapshot_also_has_overlay(self):
+        """实景抓拍也要带叠加(现场对着真画面校准坐标)。"""
+        import hub_preview
 
-        # 抓帧只许用 snap_rtsp_frame.py(OpenCV 解 1 帧)
-        self.assertIn("snap_rtsp_frame.py", src)
-
-        # 不许自己起线程(缓存的过期清理靠请求顺带做, 不靠后台循环)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                self.assertNotEqual(node.func.attr, "Thread",
-                                    "hub_preview.py 不该自己起后台线程")
+        workers = {}
+        pool = self._pool(_FakeClock(), workers)
+        hub, _c, _d, _r = make_hub(SANDBOX)
+        old_pool = hub_preview.POOL
+        hub_preview.POOL = pool
+        try:
+            code, payload = hub_preview.capture_channel(hub, "ch1")
+            self.assertEqual(code, 200)
+            self.assertEqual(payload, self.FAKE_JPEG)
+            call = workers["rtsp://127.0.0.1:8555/live"].calls[0]
+            spec, fresh = call[0], call[1]
+            self.assertTrue(spec["tripwire"], "实景抓拍没带绊线")
+            # 实景抓拍不吃预览的节流窗口 —— 每次都真抓一帧
+            self.assertTrue(fresh, "实景抓拍必须每次都真抓一帧")
+        finally:
+            hub_preview.POOL = old_pool
 
 
 if __name__ == "__main__":

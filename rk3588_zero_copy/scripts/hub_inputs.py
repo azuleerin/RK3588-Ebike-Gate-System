@@ -54,6 +54,13 @@ PLATE_RE = re.compile(
 # ★ [Tripwire] 行: [Tripwire] ch1 进 track=1288 cls=1 @(0,100) -> IN
 TRIPWIRE_RE = re.compile(
     r"\[Tripwire\]\s*(ch[0-9])\s+(进|出)\s+track=(\d+)\s+cls=(\d+)")
+# ★ C15: [车牌] 行里的【检测框】(原图像素), 供预览叠加用。
+#   实测格式: box=468x640@(2,439)  ->  宽x高@(左上角x,y)
+#   ★ 坐标就是 rk_gate 检测用的原图像素坐标(src/gate_main.cc 里 dt.img_w =
+#     nv.width), 所以画在 RTSP 原帧上是对得上的。
+BOX_RE = re.compile(r"box=(\d+)x(\d+)@\((\d+),(\d+)\)")
+# ★ 每路最多留这么多个框(多的丢掉, 免得无限涨)
+BOX_MAX_KEEP = 8
 
 # ★ OCR 置信度阈值。
 #   依据(现场实测, 不臆造): 生产日志里 168 条 [车牌] 行的 score 分布是
@@ -163,6 +170,20 @@ class LogTailWatcher(threading.Thread):
             return None
         with self._lock:
             self._track_plate[(cid, track)] = raw
+        # ★ C15: 记下这一帧的【真实】检测框, 供预览叠加用。
+        #   只记过了上面两道闸的行(score 达标 + 车牌格式合法)——
+        #   生产日志里绝大多数 [车牌] 行是背景噪声被 OCR 认成了字
+        #   (score=0.00, plate="."), 把它们全画上去只会糊一片。
+        #   ★ 绝不编造: 这里记的每一个框都来自生产日志里真实的一行。
+        mb = BOX_RE.search(line)
+        if mb:
+            bw, bh, bx, by = (int(mb.group(i)) for i in (1, 2, 3, 4))
+            with self._lock:
+                lst = self.hub.last_boxes.setdefault(cid, {"boxes": []})
+                lst["boxes"].append({"x": bx, "y": by, "w": bw, "h": bh,
+                                     "label": raw, "ts": time.time()})
+                if len(lst["boxes"]) > BOX_MAX_KEEP:
+                    del lst["boxes"][:-BOX_MAX_KEEP]
         return {"channel_id": cid, "track_id": track, "plate": raw,
                 "score": score, "source": SOURCE_PLATE_LOG}
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""hub_preview.py —— C14: 中枢侧的 4 路低帧率预览(同源去重 + 帧率节流)
+"""hub_preview.py —— C14/C15: 中枢侧的 4 路低帧率预览(同源去重 + 帧率节流 + 叠加)
 
 ★ 为什么单独一个文件:
-  gate_hub.py 的行数预算(450 行)已经【零余量】, 而"抓帧 + 缓存 + 节流"
-  属于外围关注点 —— 与视图(hub_view.py)、输入适配器(hub_inputs.py)同族。
+  gate_hub.py 的行数预算(450 行)已经【零余量】, 而"抓帧 + 缓存 + 节流 +
+  叠加"属于外围关注点 —— 与视图(hub_view.py)、输入适配器(hub_inputs.py)同族。
   核心那边只留一行调用: handle_preview_request(hub, ch_id, query)。
 
 ★ 架构(2026-12-01 拍板, 严禁偏离):
@@ -17,19 +17,32 @@
 ★ 三个关键性质:
   ① 同源去重: 现网 4 路共用同一条 rtsp://127.0.0.1:8555/live, 所以缓存按
      【源 URL】而不是按通道 —— 4 路共享同一帧, 只解码一次。
-  ② 帧率节流: 两次抓帧之间至少 MIN_INTERVAL(默认 500ms = 2 FPS), 窗口内的
-     重复请求直接命中内存里的 JPEG, 【不再抓帧】。
-  ③ 单飞: 同一源 URL 上同时来 4 个请求, 只有 1 个真的去抓, 其余 3 个
-     等它抓完共享结果(每-URL 一把锁实现)。
+  ② 帧率节流: 两次【重新抓帧】之间至少 MIN_INTERVAL(默认 500ms = 2 FPS),
+     窗口内的请求直接用【同一帧】, 只是各自画各自的绊线。
+  ③ 单飞: 同一源 URL 上同时来 4 个请求, 只有 1 个真的重新抓帧,
+     其余 3 个等它抓完共享结果(每-URL 一把锁)。
+
+★★★ C15: 叠加与"常驻 worker" ★★★
+  · 叠加(虚拟绊线/方向/通道标识/真实检测框)在 scripts/snap_rtsp_frame.py 的
+    draw_overlay() 里做 —— 那里才有 cv2。中枢进程本身仍然是【纯标准库】。
+  · 每条通道的绊线坐标不同(ch1~ch3 是 700/880, ch4 是 900/1000), 所以
+    【同源共享的是"原始帧", 叠加结果各画各的】。
+  · 常驻 worker: 一次"新建 VideoCapture + 打开 RTSP + 抓一帧"要 1.86 s 墙钟
+    / 约 2 CPU-秒(2026-12-01 本板实测), 而连接【已打开】时读一帧只要 2~6 ms
+    —— 差 370 倍。所以 worker 把 RTSP 连接一直开着, 之后每帧只花几毫秒。
+    没有它的话, 2 FPS 就是每秒 4 个 CPU-核, 根本没法用。
 
 ★ 零 NPU: 只跑 scripts/snap_rtsp_frame.py(OpenCV 解 1 帧),
-  绝不拉起 rk_zero_copy; 没人访问时【一次都不抓】。
+  绝不拉起 rk_zero_copy; 无人访问时【一次都不抓】。
 
-★ 凭据不进命令行: RTSP 地址可能带账号密码, 一律走 stdin。
+★ 凭据不进命令行: RTSP 地址可能带账号密码, 一律走 worker 的 stdin。
 """
 from __future__ import annotations
 
+import atexit
+import json
 import os
+import select
 import subprocess
 import sys
 import threading
@@ -37,11 +50,14 @@ import time
 import urllib.parse
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+_SNAP = os.path.join(_HERE, "snap_rtsp_frame.py")
 
 MIN_INTERVAL_DEFAULT = 0.5      # 默认 2 FPS
 MIN_INTERVAL_FLOOR = 0.2        # 上限 5 FPS —— 再快也不允许
-TTL_SECONDS = 15.0              # 超过这么久没人要的缓存条目清掉
-SNAP_TIMEOUT = 20.0             # 单次抓帧的上限(秒)
+TTL_SECONDS = 15.0              # 超过这么久没人要 -> 回收 worker(放掉 RTSP 连接)
+WORKER_IDLE_SECONDS = 20.0     # worker 空闲多久自己退出(放掉 RTSP 连接)
+BOX_MAX_AGE = 2.0              # 检测框最多算"新"几秒(超了就不画, 免得画个假的)
+SNAP_TIMEOUT = 25.0             # 单次请求的上限(秒)
 
 
 # ---------------------------------------------------------------------------
@@ -64,146 +80,23 @@ def find_channel(hub, cid: str):
     return None
 
 
-# ---------------------------------------------------------------------------
-# 抓帧
-# ---------------------------------------------------------------------------
-def capture_jpeg(url: str, timeout: float = SNAP_TIMEOUT):
-    """抓 1 帧 JPEG。返回 (status, payload): 200 -> JPEG 字节; 否则是 JSON dict。
+def parse_tripwire_qs(query: str):
+    """从查询串取实时绊线坐标: tw=x1,y1,x2,y2。
 
-    ★ 走【子进程】而不是在进程里 import cv2 —— 中枢是纯标准库的,
-      解码器留给 scripts/snap_rtsp_frame.py。
-    ★ 地址走 stdin 传, 不进命令行 —— RTSP 地址里可能带账号密码,
-      进命令行会被 ps 看到。
+    ★ 有了它, 页面可以【边改 x1/y1/x2/y2 边看线位】—— 改完立刻发一次请求,
+      服务端用查询串里的值画线, 不用先存草稿。
     """
+    raw = query_param(query, "tw")
+    if not raw:
+        return None
+    parts = raw.split(",")
+    if len(parts) != 4:
+        return None
     try:
-        p = subprocess.run(
-            [sys.executable, os.path.join(_HERE, "snap_rtsp_frame.py"),
-             "--url", "-"], input=url.encode(), capture_output=True,
-            timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return 504, {"error": "抓拍超时(相机/中继不可达)"}
-    except OSError as e:
-        return 500, {"error": f"抓拍失败: {e}"}
-    if p.returncode != 0 or not p.stdout:
-        err = (p.stderr or b"").decode("utf-8", "replace").strip()
-        return 502, {"error": f"抓拍失败: {err or '无画面'}"}
-    return 200, p.stdout
-
-
-def capture_frame(url: str):
-    """抓帧的薄封装, 给缓存用。返回 (jpeg 字节, 错误串)。"""
-    code, payload = capture_jpeg(url)
-    if code == 200:
-        return payload, ""
-    return b"", (payload.get("error", "") if isinstance(payload, dict)
-                 else str(payload))
-
-
-# ---------------------------------------------------------------------------
-# 同源去重 + 节流 + 单飞 的帧缓存
-# ---------------------------------------------------------------------------
-class PreviewCache:
-    """按【源 URL】去重的帧缓存: 节流 + 单飞 + 过期清理。
-
-    ★ 没有后台常驻线程 —— 过期清理靠每次请求顺带做(见 _purge)。
-      无人访问时既不抓帧也不占线程。
-    """
-
-    def __init__(self, min_interval: float = MIN_INTERVAL_DEFAULT,
-                 ttl: float = TTL_SECONDS, capture=None, clock=None):
-        self.min_interval = self._clamp(min_interval)
-        self.ttl = ttl
-        self.capture = capture or capture_frame
-        self.clock = clock or time.monotonic
-        self._lock = threading.Lock()
-        self._entries = {}
-
-    @staticmethod
-    def _clamp(interval: float) -> float:
-        """节流间隔的下限 = 200ms(5 FPS)。再快也不允许。"""
-        try:
-            v = float(interval)
-        except (TypeError, ValueError):
-            v = MIN_INTERVAL_DEFAULT
-        return max(v, MIN_INTERVAL_FLOOR)
-
-    def _entry(self, url: str) -> dict:
-        """取(没有就建)这个源 URL 的条目, 并顺手标记"刚被用过"。"""
-        with self._lock:
-            e = self._entries.get(url)
-            if e is None:
-                e = {"jpeg": b"", "err": "", "ts": 0.0, "used": 0.0,
-                     "lock": threading.Lock()}
-                self._entries[url] = e
-            e["used"] = self.clock()
-            return e
-
-    def _purge(self, now: float) -> None:
-        """清掉超过 TTL 没人要的条目(正在抓的不动)。"""
-        with self._lock:
-            for url in list(self._entries.keys()):
-                e = self._entries[url]
-                if e["lock"].locked():
-                    continue
-                if now - e["used"] > self.ttl:
-                    del self._entries[url]
-
-    def get(self, url: str, interval: float = None):
-        """取一帧。返回 (jpeg 字节, 错误串, 是否命中缓存)。
-
-        ★ 节流窗口内 -> 直接返回缓存, 【不抓帧】。
-        ★ 窗口外 -> 走单飞锁: 同一源 URL 同时只有一个线程在抓,
-          等锁期间别人已经抓好就直接用它的结果。
-        """
-        win = self.min_interval if interval is None else self._clamp(interval)
-        now = self.clock()
-        self._purge(now)
-        e = self._entry(url)
-        if e["ts"] and (now - e["ts"]) < win:
-            return e["jpeg"], e["err"], True
-        with e["lock"]:
-            now = self.clock()
-            if e["ts"] and (now - e["ts"]) < win:
-                return e["jpeg"], e["err"], True
-            jpeg, err = self.capture(url)
-            # ★ 抓帧函数必须返回 (jpeg 字节, 错误串)。返回值不对就在这里
-            #   兜住 —— 否则 int 之类的脏数据会被当成 JPEG 送进 HTTP 层,
-            #   处理器当场崩掉, 客户端只看到"连接被断开"而不是一个能看懂的
-            #   状态码(现场排查时极难定位)。
-            if not isinstance(jpeg, (bytes, bytearray)):
-                jpeg, err = b"", "抓帧返回了非法结果"
-            e["jpeg"], e["err"] = jpeg, err
-            e["ts"] = self.clock()
-            e["used"] = e["ts"]
-            return jpeg, err, False
-
-    def reset(self) -> None:
-        with self._lock:
-            self._entries.clear()
-
-    def stats(self) -> dict:
-        with self._lock:
-            return {"entries": len(self._entries),
-                    "urls": sorted(self._entries.keys())}
-
-
-#: 全局单例 —— 中枢进程内共用一份缓存(4 路共用同一个源 URL 才是去重的意义)
-CACHE = PreviewCache()
-
-
-# ---------------------------------------------------------------------------
-# 对外接口
-# ---------------------------------------------------------------------------
-def capture_channel(hub, cid: str):
-    """实景抓拍(每次都真抓一帧, 【不查】预览缓存)。返回 (status, payload)。"""
-    cid = (cid or "").strip()
-    ch = find_channel(hub, cid)
-    if ch is None:
-        return 404, {"error": f"未知通道 {cid}"}
-    url = (ch.get("rtsp_url") or "").strip()
-    if not url:
-        return 404, {"error": "该通道没有配置 RTSP 地址"}
-    return capture_jpeg(url)
+        x1, y1, x2, y2 = (float(p) for p in parts)
+    except ValueError:
+        return None
+    return {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
 
 
 def fps_interval(query: str) -> float:
@@ -220,8 +113,280 @@ def fps_interval(query: str) -> float:
     return max(1.0 / fps, MIN_INTERVAL_FLOOR)
 
 
+# ---------------------------------------------------------------------------
+# 常驻 worker —— 一个源 URL 一个进程, 把 RTSP 连接一直开着
+# ---------------------------------------------------------------------------
+class FrameWorker:
+    """抓帧 worker 进程(一个源 URL 一个)。
+
+    ★ 协议(请求一行 JSON, 响应一行 JSON 头 + 紧跟 len 字节二进制):
+        请求 {"op":"render","url":"rtsp://...","fresh":true,
+               "tripwire":{...},"direction":"in","label":"ch1","boxes":[...]}
+        响应 {"ok":true,"len":12345} + JPEG 字节
+    """
+
+    def __init__(self, url: str):
+        self.url = url
+        self.proc = None
+        self.lock = threading.Lock()
+        self._buf = b""
+
+    # ---- 进程生命周期 ----
+    def _spawn(self) -> None:
+        self.close()
+        self.proc = subprocess.Popen(
+            [sys.executable, _SNAP, "--worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, bufsize=0)
+        self._buf = b""
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def close(self) -> None:
+        proc, self.proc = self.proc, None
+        self._buf = b""
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---- 底层 IO ----
+    def _read_line(self, deadline: float):
+        """读一行(带超时)。返回 str 或 None。"""
+        while b"\n" not in self._buf:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("worker 读超时")
+            r, _, _ = select.select([self.proc.stdout], [], [], remaining)
+            if not r:
+                raise TimeoutError("worker 读超时")
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise IOError("worker 提前退出")
+            self._buf += chunk
+        line, _, self._buf = self._buf.partition(b"\n")
+        return line.decode("utf-8", "replace")
+
+    def _read_exact(self, n: int, deadline: float) -> bytes:
+        while len(self._buf) < n:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("worker 读超时")
+            r, _, _ = select.select([self.proc.stdout], [], [], remaining)
+            if not r:
+                raise TimeoutError("worker 读超时")
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise IOError("worker 提前退出")
+            self._buf += chunk
+        data, self._buf = self._buf[:n], self._buf[n:]
+        return data
+
+    # ---- 对外 ----
+    def render(self, spec: dict, fresh: bool = False,
+               timeout: float = SNAP_TIMEOUT):
+        """渲染一帧。返回 (jpeg 字节, 错误串)。"""
+        with self.lock:
+            if not self.alive():
+                self._spawn()
+            req = dict(spec)
+            req["op"] = "render"
+            req["url"] = self.url
+            req["fresh"] = bool(fresh)
+            payload = (json.dumps(req, ensure_ascii=False) + "\n").encode()
+            deadline = time.monotonic() + timeout
+            try:
+                pos = 0
+                while pos < len(payload):
+                    pos += self.proc.stdin.write(payload[pos:])
+            except (BrokenPipeError, OSError) as e:
+                self.close()
+                return b"", f"worker 写入失败: {e}"
+            try:
+                head = self._read_line(deadline)
+                info = json.loads(head)
+                if not info.get("ok"):
+                    return b"", info.get("error") or "抓拍失败"
+                data = self._read_exact(int(info.get("len") or 0), deadline)
+            except Exception as e:  # noqa: BLE001
+                self.close()
+                return b"", f"{type(e).__name__}: {e}"
+            return data, ""
+
+
+# ---------------------------------------------------------------------------
+# worker 池 —— 按源 URL 去重 + 节流 + 单飞
+# ---------------------------------------------------------------------------
+class WorkerPool:
+    """按【源 RTSP URL】复用 worker; 叠加结果按 (URL, 叠加参数) 缓存。
+
+    ★ 没有后台常驻线程:
+        · 空闲 worker 由它【自己】退出(snap_rtsp_frame.py --worker 空闲 20 s
+          就退出并放掉 RTSP 连接), 池这边下次用到时重新拉起来;
+        · 渲染结果的过期清理靠请求顺带做。
+    """
+
+    def __init__(self, worker_factory=None, ttl: float = TTL_SECONDS, clock=None):
+        self.ttl = ttl
+        self.clock = clock or time.monotonic
+        self.worker_factory = worker_factory or (lambda url: FrameWorker(url))
+        self._lock = threading.Lock()
+        self._states = {}      # url -> {"worker":..., "lock":..., "last_read":..., "used":...}
+        self._rendered = {}    # (url, 签名) -> {"jpeg":..., "ts":...}
+
+    # ---- 内部 ----
+    def _state(self, url: str) -> dict:
+        with self._lock:
+            st = self._states.get(url)
+            if st is None:
+                st = {"worker": self.worker_factory(url), "lock": threading.Lock(),
+                      "last_read": 0.0, "used": self.clock()}
+                self._states[url] = st
+            return st
+
+    def _purge(self, now: float) -> None:
+        """回收空闲太久的 worker 与渲染结果。"""
+        with self._lock:
+            for url in list(self._states.keys()):
+                st = self._states[url]
+                if now - st["used"] > self.ttl:
+                    del self._states[url]
+                    st["worker"].close()
+            for key in list(self._rendered.keys()):
+                ent = self._rendered[key]
+                if now - ent["ts"] > self.ttl:
+                    del self._rendered[key]
+
+    @staticmethod
+    def _signature(spec: dict) -> str:
+        return json.dumps({k: spec.get(k) for k in
+                           ("tripwire", "direction", "label", "boxes", "quality")},
+                          sort_keys=True, ensure_ascii=False)
+
+    # ---- 对外 ----
+    def render(self, url: str, spec: dict, min_interval: float = None,
+               timeout: float = SNAP_TIMEOUT):
+        """渲染一帧。返回 (jpeg 字节, 错误串, 是否命中缓存)。"""
+        win = self._clamp(min_interval)
+        now = self.clock()
+        self._purge(now)
+        key = (url, self._signature(spec))
+
+        with self._lock:
+            ent = self._rendered.get(key)
+            if ent is not None and (now - ent["ts"]) < win:
+                return ent["jpeg"], "", True
+
+        st = self._state(url)
+        with st["lock"]:
+            # 单飞: 同一源上同时来的请求, 只有第一个会真的重新抓帧
+            now = self.clock()
+            fresh = (now - st["last_read"]) >= win
+            data, err = st["worker"].render(spec, fresh=fresh, timeout=timeout)
+            now = self.clock()
+            st["used"] = now
+            if fresh and not err:
+                st["last_read"] = now
+            if not err and data:
+                with self._lock:
+                    self._rendered[key] = {"jpeg": data, "ts": now}
+            return data, err, False
+
+    @staticmethod
+    def _clamp(interval) -> float:
+        """节流间隔下限 = 200ms(5 FPS)。再快也不允许。"""
+        if interval is None:
+            return MIN_INTERVAL_DEFAULT
+        try:
+            v = float(interval)
+        except (TypeError, ValueError):
+            v = MIN_INTERVAL_DEFAULT
+        return max(v, MIN_INTERVAL_FLOOR)
+
+    def close(self) -> None:
+        with self._lock:
+            for st in self._states.values():
+                st["worker"].close()
+            self._states.clear()
+            self._rendered.clear()
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {"workers": len(self._states),
+                    "rendered": len(self._rendered),
+                    "urls": sorted(self._states.keys())}
+
+
+#: 全局单例 —— 中枢进程内共用一份(4 路共用同一个源 URL 才是去重的意义)
+POOL = WorkerPool()
+
+
+def _shutdown_pool() -> None:
+    try:
+        POOL.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+atexit.register(_shutdown_pool)
+
+
+# ---------------------------------------------------------------------------
+# 对外接口
+# ---------------------------------------------------------------------------
+def _channel_boxes(hub, cid: str):
+    """取这一路【真实且新鲜】的检测框。
+
+    ★ 绝不伪造: 只用 hub_inputs.py 从生产日志里真读出来的框, 而且只认
+      BOX_MAX_AGE 秒内的 —— 过期的框画在新帧上就是"假框"。
+    """
+    boxes = getattr(hub, "last_boxes", None) or {}
+    ent = boxes.get(cid)
+    if not isinstance(ent, dict):
+        return []
+    now = time.time()
+    out = []
+    for b in ent.get("boxes") or []:
+        if not isinstance(b, dict):
+            continue
+        try:
+            age = now - float(b.get("ts") or 0)
+        except (TypeError, ValueError):
+            continue
+        if age > BOX_MAX_AGE:
+            continue
+        out.append(b)
+    return out
+
+
+def _overlay_spec(hub, ch: dict, cid: str, query: str) -> dict:
+    """组装这一路的叠加参数(绊线/方向/标识/检测框)。"""
+    tw = parse_tripwire_qs(query)
+    if tw is None:
+        tw = ch.get("tripwire") or {}
+    direction = query_param(query, "dir") or ch.get("direction") or ""
+    label = cid
+    loc = ch.get("location") or ""
+    if loc:
+        label = f"{cid} {loc}"
+    return {"tripwire": tw, "direction": direction, "label": label,
+            "boxes": _channel_boxes(hub, cid), "quality": 80}
+
+
 def handle_preview_request(hub, ch_id: str, query: str = ""):
-    """C14 的统一入口。返回 (status, payload)。
+    """C14/C15 的统一入口。返回 (status, payload)。
 
     · 200 -> payload 是 JPEG 字节
     · 404 -> 非法通道 / 该路没配 RTSP 地址
@@ -229,8 +394,8 @@ def handle_preview_request(hub, ch_id: str, query: str = ""):
 
     ★ ch_id 允许带 .jpg 后缀(浏览器直接拿 URL 当文件名用)。
     ★ 查询串里的 t=... 是浏览器端的缓存破坏参数, 【必须忽略】——
-      缓存的 key 是【源 RTSP URL】, 不是请求路径, 所以 t 不会绕过节流。
-      查询串里只有 fps= 有意义(见 fps_interval)。
+      缓存的 key 是【源 RTSP URL】+ 叠加参数, 所以 t 绕不过服务端的节流。
+      查询串里 tw= (实时绊线) 与 fps= (帧率上限) 有意义。
     """
     cid = (ch_id or "").strip()
     if cid.endswith(".jpg"):
@@ -242,7 +407,29 @@ def handle_preview_request(hub, ch_id: str, query: str = ""):
     url = (ch.get("rtsp_url") or "").strip()
     if not url:
         return 404, {"error": "该通道没有配置 RTSP 地址"}
-    jpeg, err, _cached = CACHE.get(url, interval=fps_interval(query))
-    if not jpeg:
+    spec = _overlay_spec(hub, ch, cid, query)
+    data, err, _cached = POOL.render(url, spec,
+                                     min_interval=fps_interval(query))
+    if not data:
         return 503, {"error": err or "抓拍失败(相机/中继不可达)"}
-    return 200, jpeg
+    return 200, data
+
+
+def capture_channel(hub, cid: str):
+    """实景抓拍(每次都真抓一帧, 不查预览缓存)。返回 (status, payload)。
+
+    ★ 同样带叠加: 现场对着真画面一次校准确认绊线坐标 —— 这是 C15 的目的。
+    """
+    cid = (cid or "").strip()
+    ch = find_channel(hub, cid)
+    if ch is None:
+        return 404, {"error": f"未知通道 {cid}"}
+    url = (ch.get("rtsp_url") or "").strip()
+    if not url:
+        return 404, {"error": "该通道没有配置 RTSP 地址"}
+    spec = _overlay_spec(hub, ch, cid, "")
+    # min_interval=0 -> 每次都重新抓帧(实景抓拍要的就是最新一帧)
+    data, err, _cached = POOL.render(url, spec, min_interval=0.0)
+    if not data:
+        return 503, {"error": err or "抓拍失败(相机/中继不可达)"}
+    return 200, data

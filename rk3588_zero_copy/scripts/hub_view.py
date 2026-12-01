@@ -382,8 +382,21 @@ function prevTick(){
     const img2=new Image();
     img2.onload=function(){el.src=img2.src;el.style.display='block';};
     img2.onerror=function(){el.style.display='none';};
-    img2.src=BASE+'/preview/'+encodeURIComponent(id)+'.jpg?t='+Date.now();
+    // ★ C15: 把【当前输入框里的】绊线坐标一起发过去 —— 改完坐标不用先存
+    //   草稿, 下一帧就画出新线位(服务端优先用查询串里的坐标)。
+    //   dir 传通道方向, 服务端据此在绊线中点标出 IN/OUT。
+    img2.src=BASE+'/preview/'+encodeURIComponent(id)+'.jpg?t='+Date.now()
+        +curTripQ(id);
   });
+}
+// 取某一路当前的绊线坐标与方向(供预览实时叠加)
+function curTripQ(id){
+  const g=function(n){const e=document.getElementById(n+'-'+id);
+                       return e?e.value:'';};
+  const tw=[g('twx1'),g('twy1'),g('twx2'),g('twy2')].join(',');
+  const dirEl=document.getElementById('dir-'+id);
+  const dir=dirEl?dirEl.value:'';
+  return '&tw='+encodeURIComponent(tw)+'&dir='+encodeURIComponent(dir);
 }
 function prevStart(){
   prevTick();

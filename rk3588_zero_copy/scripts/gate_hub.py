@@ -153,6 +153,8 @@ class Hub:
         self.device_count = {"in": 0, "out": 0, "ts": ""}
         # 日志尾部的过滤统计(证明噪声被挡住了): 由 LogTailWatcher 写
         self.input_stats = {}
+        # ★ C15: 每一路【真实】的检测框(由 LogTailWatcher 从生产日志里提取)
+        self.last_boxes = {}
 
     def channels(self) -> list:
         """4 路配置(热生效字段 + 草稿字段 合并)。给页面用。"""
